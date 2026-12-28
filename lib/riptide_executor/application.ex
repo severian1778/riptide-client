@@ -103,11 +103,10 @@ defmodule RiptideExecutor.Application do
         # Dormant mode: supervisor with no children. The app is
         # "running" from the umbrella's perspective but does
         # nothing and contacts nothing.
-        []
+        [RiptideExecutor.Ledger]
       end
 
     opts = [strategy: :one_for_one, name: RiptideExecutor.Supervisor]
     Supervisor.start_link(children, opts)
   end
 end
-
