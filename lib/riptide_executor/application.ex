@@ -104,6 +104,7 @@ defmodule RiptideExecutor.Application do
         # "running" from the umbrella's perspective but does
         # nothing and contacts nothing.
         [
+          {Finch, name: RiptideExecutor.Finch},
           RiptideExecutor.Ledger,
           {Registry, keys: :unique, name: RiptideExecutor.TradeRegistry},
           {Registry, keys: :duplicate, name: RiptideExecutor.PulseRegistry}
