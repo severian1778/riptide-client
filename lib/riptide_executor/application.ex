@@ -103,7 +103,11 @@ defmodule RiptideExecutor.Application do
         # Dormant mode: supervisor with no children. The app is
         # "running" from the umbrella's perspective but does
         # nothing and contacts nothing.
-        [RiptideExecutor.Ledger]
+        [
+          RiptideExecutor.Ledger,
+          {Registry, keys: :unique, name: RiptideExecutor.TradeRegistry},
+          {Registry, keys: :duplicate, name: RiptideExecutor.PulseRegistry}
+        ]
       end
 
     opts = [strategy: :one_for_one, name: RiptideExecutor.Supervisor]
