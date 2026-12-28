@@ -24,9 +24,11 @@ defmodule RiptideExecutor.ManagedTradeTest do
 
   alias RiptideExecutor.{FakeVenue, Ledger, ManagedTrade, StubOracle}
 
-  # Geometry: entry 100, tier-1 stop 1% → 1R = $1.00 of price. Bankroll
-  # 10 × kelly 0.2 ÷ risk 1.0 = 2.0 BTC initial position (unabsorbed).
-  # ABSORBED → close_mult ×0.5 → kelly_eff 0.1 → qty 1.0. Tiers 2/2.
+  # Geometry: entry 100, tier-1 stop 1% → 1R = $1.00 of price.
+  # SIZING: units = close × quiet; notional = units × 1% of bankroll.
+  # Bankroll 20_000 → 1% = $200 → 1 unit = 2.0 BTC at entry 100.
+  # Base (1×1) → 2.0 BTC. ABSORBED → close ×0.5 → 1 unit of 0.5 → 1.0 BTC.
+  # Tiers 2/2 bars.
   @entry 100.0
   @tables ~w(exec_trades exec_fills exec_events exec_seen)a
 
@@ -41,7 +43,6 @@ defmodule RiptideExecutor.ManagedTradeTest do
       "direction" => if(bearish?, do: "bearish", else: "bullish"),
       "entry_price" => @entry,
       "cdf_vpin" => 0.97,
-      "kelly_fraction" => 0.2,
       "risk_anchor_horizon" => "3h",
       "close_mult" => Keyword.get(opts, :close_mult, 1.0),
       "quiet_mult" => Keyword.get(opts, :quiet_mult, 1.0),
@@ -93,7 +94,8 @@ defmodule RiptideExecutor.ManagedTradeTest do
 
   setup do
     System.put_env("MAX_POSITION_BTC", "100")
-    System.put_env("KELLY_CAP", "1.0")
+    # Exact-math tests: no unit floor. The floor has its own test.
+    System.put_env("MIN_UNIT_BTC", "0.0")
 
     ensure_ledger()
     ensure_fake_venue()
@@ -106,7 +108,7 @@ defmodule RiptideExecutor.ManagedTradeTest do
 
     on_exit(fn ->
       System.delete_env("MAX_POSITION_BTC")
-      System.delete_env("KELLY_CAP")
+      System.delete_env("MIN_UNIT_BTC")
     end)
 
     :ok
@@ -162,10 +164,15 @@ defmodule RiptideExecutor.ManagedTradeTest do
   # Drivers
   # ============================================================
 
-  defp open_trade(ladder, bankroll \\ 10.0) do
+  # Bankroll 20_000: 1% = $200 → 1 unit = 2.0 BTC at entry 100.
+  defp open_trade(ladder, bankroll \\ 20_000.0, mode \\ :ladder, side \\ "LONG") do
     key = {ladder["symbol"], ladder["market_type"], ladder["anchor_ts"]}
     :ok = Ledger.record_trade(key, %{pred: ladder, source: :test, kind: :ladder})
-    {:ok, pid} = ManagedTrade.start_link({FakeVenue, StubOracle, key, ladder, bankroll})
+
+    account = %{side: side, master: "0xtest-master", agent: "0x" <> String.duplicate("aa", 32)}
+
+    {:ok, pid} =
+      ManagedTrade.start_link({FakeVenue, StubOracle, key, ladder, bankroll, account, mode})
 
     wait_until(fn ->
       trade = Ledger.get_trade(key)
@@ -248,6 +255,7 @@ defmodule RiptideExecutor.ManagedTradeTest do
     st = live(anchor_close_pulse(pid, anchor, 100.0))
 
     assert st.phase == :walking
+    # units 1.0 → $200 notional → 2.0 BTC
     assert [%{price: 100.0, qty: 2.0}] = Ledger.fills(key)
   end
 
@@ -261,13 +269,14 @@ defmodule RiptideExecutor.ManagedTradeTest do
 
     st = live(anchor_close_pulse(pid, anchor, 99.5))
 
-    # absorbed → close_mult ×0.5 → kelly_eff 0.1 → qty = 10 × 0.1 / 1.0
+    # absorbed → close_mult ×0.5 → units 0.5 → $100 → 1.0 BTC
     assert st.phase == :walking
     assert_in_delta st.pos, 1.0, 1.0e-9
 
     trade = Ledger.get_trade(key)
     assert trade.absorbed == true
     assert trade.close_mult == 0.5
+    assert_in_delta trade.units, 0.5, 1.0e-9
     # risk recomputed from the ACTUAL fill (99.50): 99.5 × 1% = 0.995
     assert_in_delta trade.capital_risked, 0.995, 1.0e-9
     assert [%{price: 99.5, qty: 1.0}] = Ledger.fills(key)
@@ -340,40 +349,50 @@ defmodule RiptideExecutor.ManagedTradeTest do
   end
 
   # ============================================================
-  # 3. The multiples — capital scaled by close × quiet
+  # 3. The multiplier — units = close × quiet, capped, floored
   # ============================================================
 
-  test "multiples scale the position, capped by KELLY_CAP" do
-    System.put_env("KELLY_CAP", "1.0")
+  test "multiplier scales the position: 2.0 × 3.0 → 6 units" do
     ladder = ladder(close_mult: 2.0, quiet_mult: 3.0)
     {key, pid, anchor} = open_trade(ladder)
 
     st = live(anchor_close_pulse(pid, anchor, 100.0))
 
-    # not absorbed → broadcast multiples: kelly_eff = min(0.2 × 6, 1.0)
-    assert_in_delta st.pos, 10.0, 1.0e-9
+    # units 6 → $1,200 notional → 12.0 BTC
+    assert_in_delta st.pos, 12.0, 1.0e-9
 
     trade = Ledger.get_trade(key)
     assert trade.close_mult == 2.0
     assert trade.quiet_mult == 3.0
-    assert_in_delta trade.kelly_eff, 1.0, 1.0e-9
-    assert_in_delta trade.capital_risked, 10.0, 1.0e-9
+    assert_in_delta trade.units, 6.0, 1.0e-9
+    assert_in_delta trade.capital_risked, 12.0, 1.0e-9
   end
 
-  test "multiples below the cap apply exactly: 1.5 × 2.0 → kelly 0.6" do
-    System.put_env("KELLY_CAP", "1.0")
+  test "multiplier capped by MAX_MULTIPLIER" do
+    System.put_env("MAX_MULTIPLIER", "5.0")
+    on_exit(fn -> System.delete_env("MAX_MULTIPLIER") end)
+
+    ladder = ladder(close_mult: 2.0, quiet_mult: 3.0)
+    {key, pid, anchor} = open_trade(ladder)
+
+    st = live(anchor_close_pulse(pid, anchor, 100.0))
+
+    # units capped at 5 → $1,000 → 10.0 BTC
+    assert_in_delta st.pos, 10.0, 1.0e-9
+    assert_in_delta Ledger.get_trade(key).units, 5.0, 1.0e-9
+  end
+
+  test "multiplier below the cap applies exactly: 1.5 × 2.0 → 3 units" do
     ladder = ladder(close_mult: 1.5, quiet_mult: 2.0)
     {key, pid, anchor} = open_trade(ladder)
 
     st = live(anchor_close_pulse(pid, anchor, 100.0))
 
     assert_in_delta st.pos, 6.0, 1.0e-9
-    assert_in_delta Ledger.get_trade(key).kelly_eff, 0.6, 1.0e-9
+    assert_in_delta Ledger.get_trade(key).units, 3.0, 1.0e-9
   end
 
   test "missing multiples default to x1 — old broadcasts still trade" do
-    System.put_env("KELLY_CAP", "1.0")
-
     plain =
       ladder()
       |> Map.delete("close_mult")
@@ -383,11 +402,27 @@ defmodule RiptideExecutor.ManagedTradeTest do
 
     st = live(anchor_close_pulse(pid, anchor, 100.0))
     assert_in_delta st.pos, 2.0, 1.0e-9
-    assert_in_delta Ledger.get_trade(key).kelly_eff, 0.2, 1.0e-9
+    assert_in_delta Ledger.get_trade(key).units, 1.0, 1.0e-9
+  end
+
+  test "tiny positions floor at MIN_UNIT_BTC" do
+    System.put_env("MIN_UNIT_BTC", "0.001")
+    on_exit(fn -> System.delete_env("MIN_UNIT_BTC") end)
+
+    # bankroll 1.0 → 1% = $0.01 → 1 unit → 0.0001 BTC → floored to 0.001
+    ladder = ladder()
+    {key, pid, anchor} = open_trade(ladder, 1.0)
+
+    st = live(anchor_close_pulse(pid, anchor, 100.0))
+
+    assert_in_delta st.pos, 0.001, 1.0e-12
+    trade = Ledger.get_trade(key)
+    assert_in_delta trade.units, 1.0, 1.0e-9
+    assert_in_delta trade.capital_risked, 0.001, 1.0e-12
   end
 
   # ============================================================
-  # 4. The certified walk — hand-derived, pinned
+  # 4. The certified walk — hand-derived, pinned, 1:1 with the grader
   # ============================================================
 
   test "bank at tier-1 tp2: half off, +1R, stop ratchets, escalates" do
@@ -428,7 +463,7 @@ defmodule RiptideExecutor.ManagedTradeTest do
     assert 101.6 in prices
   end
 
-  test "straight stop before any bank: exactly -1R at the stop price" do
+  test "straight stop before any bank: exactly -1R, ending :stopped_no_bank" do
     ladder = ladder()
     {key, pid, anchor} = open_trade(ladder)
 
@@ -440,15 +475,15 @@ defmodule RiptideExecutor.ManagedTradeTest do
     trade = closed_trade(key)
 
     assert trade.total_r == -1.0
-    assert trade.ending == :stop
-    assert event_names(key) == [:stop]
+    assert trade.ending == :stopped_no_bank
+    assert event_names(key) == [:stopped_no_bank]
 
     prices = Enum.map(Ledger.fills(key), & &1.price)
     assert 100.0 in prices
     assert 99.0 in prices
   end
 
-  test "stop after bank: books at the ratcheted stop, stays positive" do
+  test "stop after bank: books at the ratcheted stop, ending :stopped_after_bank" do
     ladder = ladder()
     {key, pid, anchor} = open_trade(ladder)
 
@@ -461,15 +496,15 @@ defmodule RiptideExecutor.ManagedTradeTest do
     trade = closed_trade(key)
 
     assert trade.total_r == 1.5
-    assert trade.ending == :stop
-    assert event_names(key) == [:bank, :stop]
+    assert trade.ending == :stopped_after_bank
+    assert event_names(key) == [:bank, :stopped_after_bank]
   end
- 
+
   # ============================================================
-  # 5. Reporting: multiples + capital + dollars, no ambiguity
+  # 5. Reporting: multiplier + capital + dollars, no ambiguity
   # ============================================================
 
-  test "the trade record carries multiples, capital, and dollar P&L" do
+  test "the trade record carries multiples, units, capital, and dollar P&L" do
     # TrackRecord reads ALL closed trades in DETS — sibling tests in the
     # same run legitimately leave closed trades behind. Assert DELTAS,
     # not absolute counts.
@@ -493,7 +528,7 @@ defmodule RiptideExecutor.ManagedTradeTest do
 
     assert trade.close_mult == 2.0
     assert trade.quiet_mult == 1.0
-    assert_in_delta trade.kelly_eff, 0.4, 1.0e-9
+    assert_in_delta trade.units, 2.0, 1.0e-9
     assert_in_delta trade.capital_risked, 4.0, 1.0e-9
     assert trade.absorbed == false
 

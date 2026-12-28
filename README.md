@@ -1,875 +1,822 @@
 # Riptide Executor
 
-**The robot that takes the predictions and places the trades.**
+Riptide Executor is an Elixir trading service that consumes Riptide ladder predictions and manages the resulting BTC trades on Hyperliquid or KuCoin Futures.
 
-```
-┌──────────────────┐         ┌───────────────────┐         ┌──────────────┐
-│   RIPTIDE SERVER │ websocket│   THIS EXECUTOR   │  orders  │  HYPERLIQUID │
-│  finds toxic flow │ ───────> │  decides + manages │ ───────> │   (or KuCoin)│
-│  builds ladders   │ ladders  │   every trade      │  BTC perp│              │
-└──────────────────┘         └───────────────────┘         └──────────────┘
-```
+It is responsible for the complete execution lifecycle:
 
-The server watches Bitcoin and finds moments when aggressive money slams
-into the market. When it finds one, it sends the executor a **ladder** —
-a complete trade plan. The executor's only job is to turn that plan into
-real orders and babysit the trade until it's done.
+- Connects to the central Riptide prediction feed.
+- Deduplicates live and backfilled ladder signals.
+- Waits for the anchor candle to close before entering.
+- Adjusts position sizing when the anchor candle absorbs the signal.
+- Places the entry, protective stop, and profit-taking orders.
+- Banks portions of the position, ratchets stops, and handles tier timeouts.
+- Records trades, fills, events, and outcomes in a durable local ledger.
+- Provides console tools for monitoring, reconciliation, and emergency intervention.
 
-This README explains everything: what each piece does, how to set it up,
-how to get the keys, and what buttons to press.
+Only `ladder_prediction` events are traded. Legacy flat `prediction` events are ignored.
 
 ---
 
-## Table of Contents
+## Important: Hyperliquid now uses separate LONG and SHORT accounts
 
-1. [What This Software Does](#1-what-this-software-does)
-2. [The Ladder Trade — In Plain Words](#2-the-ladder-trade--in-plain-words)
-3. [Every Module, Explained](#3-every-module-explained)
-4. [The Venues (Where Trades Happen)](#4-the-venues-where-trades-happen)
-5. [Setup — Step by Step](#5-setup--step-by-step)
-6. [Hyperliquid + Rabby Wallet Setup](#6-hyperliquid--rabby-wallet-setup)
-7. [Getting a Token from the Riptide API](#7-getting-a-token-from-the-riptide-api)
-8. [The .env File — Every Line Explained](#8-the-env-file--every-line-explained)
-9. [Running It](#9-running-it)
-10. [Basic Operations — The Command Cheat Sheet](#10-basic-operations--the-command-cheat-sheet)
-11. [Safety Rules the Code Enforces](#11-safety-rules-the-code-enforces)
-12. [When Something Goes Wrong](#12-when-something-goes-wrong)
-13. [Appendix A: Where the Predictions Come From](#13-appendix-where-the-predictions-come-from)
-14. [Appendix B: Operating the Client](#14-appendix-operating-the-client)
+Hyperliquid execution uses **two credential pairs**, one for each direction:
 
----
-
-## 1. What This Software Does
-
-Read this sentence slowly, because it's the whole point:
-
-> **The server tells the executor WHAT to trade. The executor decides
-> WHETHER and HOW BIG, then places the orders and manages the trade on
-> its own — no server needed after that.**
-
-If the server dies mid-trade, nothing bad happens. The trade keeps
-running on its own heartbeat (one price check every minute from Binance
-directly). The executor is deliberately built so it never depends on
-the server once a trade has started.
-
-### What happens when a trade signal arrives
-
-```
-1. Server sends a ladder  ──>  Executor checks: "did I already trade this?" (yes → ignore)
-2. Executor checks: "is DRY_RUN on?"              (yes → just log it, do nothing)
-3. Executor waits for the anchor candle to close  (zero orders until then)
-4. Executor checks: "did the candle close against us?"
-        yes → trade at HALF size (still trades, never skips)
-        no  → trade at full size
-5. Executor buys/sells on the venue, instantly places a stop loss
-6. Every 5 seconds: "did anything fill yet?"
-7. When the take-profit fills → bank half, MOVE THE STOP UP, move to next tier
-8. When the time runs out → sell whatever's left, write it all down
-9. Every step is written to a permanent journal on disk
-```
-
----
-
-## 2. The Ladder Trade — In Plain Words
-
-Every signal is not one trade. It's a **ladder** of up to 5 tiers,
-shortest time horizon first. Think of it like climbing stairs:
-
-```
-Tier 1 (3h):  small stop, small target  → first rung
-Tier 2 (6h):  bigger target             → second rung
-Tier 3 (12h): bigger still              → ...
-Tier 4 (24h): ...
-Tier 5 (2d):  the top of the ladder
-```
-
-**The rules of the climb:**
-
-- **Enter once, at the start.** One buy (or sell) for the whole trade.
-- **At each tier's target price:** sell HALF of what you're holding.
-  That's called **banking** — taking profit off the table.
-- **Every time you bank, the stop loss moves UP** to lock in profit.
-  After the first bank you literally cannot lose money on the trade
-  anymore.
-- **If a tier's time runs out without hitting its target:** the stop
-  moves up anyway and you climb to the next tier with more patience.
-- **Last tier:** bank once, then just hold the rest until the final
-  timer ends, then sell.
-
-**The R unit.** All profit and loss is measured in **R**, where 1R =
-the dollar distance of the stop loss. If your stop is $190 away and you
-make $190, that's +1R. This makes trades comparable no matter what size
-they are. Dollars = R × dollars actually risked. The scoreboard does
-this math for you.
-
-**Sizing.** How big is the position?
-`kelly × close_mult × quiet_mult`, capped. Kelly is a centuries-old
-betting formula — bet more when the odds are good, less when they're
-shaky. The server sends its Kelly suggestion; the executor may cut it
-in half if the anchor candle closed against the trade direction (a bad
-omen), and never bets above the `KELLY_CAP`.
-
----
-
-## 3. Every Module, Explained
-
-Each file in `apps/riptide_executor/lib/riptide_executor/` does exactly
-one job. Here's the map:
-
-| Module | One-sentence job | Read this if... |
-|---|---|---|
-| **`feed.ex`** | The ear. Connects to the server over websocket, hears ladders, drops duplicates. | you wonder "am I receiving signals?" |
-| **`dedupe.ex`** | The memory of "already seen this one." Lives on disk, survives restarts. | the same trade tries to happen twice |
-| **`trade_engine.ex`** | The gatekeeper. Decides: dry-run? which venue? how much money? One ladder in, one go/no-go out. | you want to change which venue trades |
-| **`trade_supervisor.ex`** | The manager of managers. Starts one trade-worker per ladder, makes sure a crash in one trade can't hurt another. | a trade crashed and you want to know why nothing else broke |
-| **`managed_trade.ex`** | **The heart.** One worker that walks ONE trade from entry to exit: queue → enter → bank → move stop → escalate → exit. Every safety rule lives here. | you want to understand the actual trade logic |
-| **`market_feed.ex`** | The heartbeat. Every minute it asks Binance for the just-closed candle price and shouts it to all open trades. | trades seem frozen — check if this is alive |
-| **`oracle.ex`** | The historian. If a trade starts late and missed the anchor candle, it fetches that candle's close from Binance's history. | a trade starts within 2 minutes of its signal |
-| **`ledger.ex`** | The accountant. Writes every decision, fill, and event to disk (DETS files). Survives restarts. Everything not written here didn't happen. | you need proof of what happened |
-| **`venue.ex`** | The rulebook. Defines the 10 things any exchange must be able to do. No logic — just the contract. | you're adding a new exchange |
-| **`hyperliquid/venue.ex`** | Hyperliquid's translator. Turns generic commands into Hyperliquid's exact API shape. | Hyperliquid order problems |
-| **`hyperliquid/client.ex`** | Hyperliquid's handshake. Signs every order cryptographically with your agent key. All the crypto math lives here. | "invalid signature" errors |
-| **`kucoin/venue.ex`** + **`kucoin/client.ex`** | Same two jobs, for KuCoin futures. | trading on KuCoin |
-| **`fake_venue.ex`** | The practice dummy. A fake exchange for tests — no network, no money, totally predictable. | running the test suite |
-| **`status.ex`** | The dashboard. One command that prints everything: is the heartbeat alive, what trades are open, how far along. | you want to see what's happening RIGHT NOW |
-| **`track_record.ex`** | The scoreboard. Sums up every closed trade: wins, losses, total R, total dollars. | "are we actually making money?" |
-| **`reconcile.ex`** | The detective. Compares three things — the books, the running processes, and what the exchange actually holds — and fixes/report mismatches. | a crash left things in a weird state |
-| **`application.ex`** | The ignition switch. Starts everything in the right order. If no API token is set, starts nothing (safe). | boot problems |
-
----
-
-## 4. The Venues (Where Trades Happen)
-
-A "venue" is the exchange where real orders go. The executor can talk
-to more than one — you pick with the `VENUE` line in `.env`.
-
-### Hyperliquid (the default, and what we use)
-
-| Fact | Value |
+| Signal direction | Hyperliquid account |
 |---|---|
-| What it is | A decentralized perp exchange. Your money stays in your own wallet. |
-| Symbol | BTC-PERP (asset id 0 mainnet / 3 testnet) |
-| Margin | **Isolated 10x** — each trade locks only its own margin. A blow-up eats one trade, not your account. |
-| Stops | Real trigger orders held by the exchange. Fires even if your computer is off. |
-| Quirk | No true "market orders" — the executor fakes one with an instant limit order priced 0.5% through the book. You'll never notice. |
+| Bullish / long | `HYPERLIQUID_LONG_*` |
+| Bearish / short | `HYPERLIQUID_SHORT_*` |
 
-**Why we like it:** your funds are never custodied by anyone. The agent
-wallet (next section) can trade but **cannot withdraw**. Worst case, a
-leaked key loses open margin — never the account.
+Each side requires:
 
-### KuCoin Futures (built, tested, standing by)
+- The **master wallet address** whose account will hold the position.
+- An **agent private key** authorized to trade for that master wallet.
 
-| Fact | Value |
-|---|---|
-| What it is | A centralized exchange. Money sits in a KuCoin account. |
-| Symbol | XBTUSDTM (linear USDT contracts, 0.001 BTC each) |
-| Margin | Isolated 5x |
-| Stops | Trigger orders, mark-price based |
-| Note | Sizes convert to whole contracts; small trades get floored. Set `VENUE=kucoin` to use it. |
+The intended setup is separate LONG and SHORT wallets or accounts. This keeps directional balances, positions, margin, and reporting separate.
 
-### FakeVenue (tests only)
+The old single-account variables are no longer used:
 
-A fake exchange used by the automated tests. Zero network, zero money,
-perfectly predictable. Never runs in production.
+```bash
+# Obsolete — do not use these for new installations
+HYPERLIQUID_MASTER_ADDRESS=
+HYPERLIQUID_AGENT_KEY=
+```
+
+Replace them with:
+
+```bash
+HYPERLIQUID_LONG_MASTER_ADDRESS=0x-long-master-address
+HYPERLIQUID_LONG_AGENT_KEY=0x-long-agent-private-key
+
+HYPERLIQUID_SHORT_MASTER_ADDRESS=0x-short-master-address
+HYPERLIQUID_SHORT_AGENT_KEY=0x-short-agent-private-key
+```
+
+Configure both pairs before enabling live Hyperliquid trading. A bullish signal needs the LONG pair; a bearish signal needs the SHORT pair. Missing credentials for the direction being traded prevent that signal from executing correctly.
+
+KuCoin is different: it has one credential set per deployment, and its adapter ignores the directional Hyperliquid account argument.
 
 ---
 
-## 5. Setup — Step by Step
+## Trading and risk behavior
 
-Do these in order. Don't skip.
+The executor is designed around the following rules:
 
-### 5.1 Install the tools
+- Every fresh, non-duplicate ladder reaches the entry decision.
+- No orders are sent before the anchor candle closes.
+- An anchor close against the trade direction is considered **absorbed** and reduces sizing.
+- Late registrations use a best-effort historical candle lookup.
+- Failure to obtain the historical anchor close does not skip the trade.
+- Signals with numeric `|ofi| <= 0.05` are skipped as deadzone signals.
+- Entry size comes from the ladder multipliers and the live venue bankroll.
+- Every opened position must receive a protective stop.
+- A failed initial stop placement triggers an immediate flatten attempt.
+- Stops are checked before banks during polling.
+- Replacement stops are placed before old stops are cancelled.
+- Rejected exits are retried or reconciled against the venue’s actual position.
+- A trade is never reopened merely because its process restarted.
+- R multiples, capital risked, and dollar P&L are recorded for reporting.
 
-You need **Elixir 1.18+** (which brings Erlang with it).
+---
 
-**Linux (Ubuntu/Debian):**
-```bash
-sudo apt install erlang elixir
-elixir --version   # must say 1.18 or higher
+## Architecture
+
+The main execution path is:
+
+```text
+Riptide central server
+        │
+        ▼
+RiptideExecutor.Feed
+        │
+        ▼
+RiptideExecutor.TradeEngine
+        │
+        ▼
+RiptideExecutor.TradeSupervisor
+        │
+        ▼
+RiptideExecutor.ManagedTrade
+        │
+        ▼
+Hyperliquid.Venue or Kucoin.Venue
 ```
 
-**Mac:**
-```bash
-brew install elixir
+Supporting services:
+
+```text
+MarketFeed ── per-minute closed-bar pulses ──▶ ManagedTrade
+Oracle ────── historical anchor close ───────▶ ManagedTrade
+Ledger ────── durable trades/fills/events ───▶ all execution stages
 ```
 
-### 5.2 Get the code
+### Module responsibilities
 
-```bash
-git clone <your-repo>
-cd riptide
-```
+| Module | Responsibility |
+|---|---|
+| `RiptideExecutor.Feed` | Websocket connection, freshness checks, deduplication, ladder routing |
+| `RiptideExecutor.TradeEngine` | Directional account selection, venue selection, live bankroll lookup, trade-mode selection |
+| `RiptideExecutor.TradeSupervisor` | Starts and isolates one process per trade |
+| `RiptideExecutor.ManagedTrade` | Entry protocol, sizing, stops, banks, timeouts, exits, and R accounting |
+| `RiptideExecutor.MarketFeed` | Minute-aligned Binance closed-bar price pulses |
+| `RiptideExecutor.Oracle` | Historical anchor-candle lookup for late registrations |
+| `RiptideExecutor.Ledger` | Durable DETS trade journal and deduplication set |
+| `RiptideExecutor.Reconcile` | Compares ledger records, running processes, and exchange positions |
+| `RiptideExecutor.Status` | Live operational dashboard |
+| `RiptideExecutor.TrackRecord` | Closed-trade performance reporting |
+| `RiptideExecutor.Accounts` | LONG/SHORT Hyperliquid credential resolution |
+| `RiptideExecutor` | Short operator-facing console commands |
 
-### 5.3 Install dependencies
+Each trade runs in its own process. A failure in one trade does not directly restart other trades.
 
-From the **umbrella root** (the top folder):
+---
+
+## Requirements
+
+- Elixir `~> 1.18`
+- Erlang/OTP compatible with that Elixir version
+- A Riptide API token
+- Access to the Riptide websocket server
+- Access to Binance Futures public kline data
+- Hyperliquid or KuCoin credentials for live trading
+
+Install dependencies and compile:
 
 ```bash
 mix deps.get
 mix compile
 ```
 
-If `mix compile` finishes with no red errors, the code is good.
-
-### 5.4 Create your `.env`
-
-Go to [Section 8](#8-the-env-file--every-line-explained) and build the
-file. **Do this before running anything.**
-
-### 5.5 Start the executor
+Run the test suite:
 
 ```bash
-iex -S mix
+mix test
 ```
 
-With `DRY_RUN=true` (the default), it connects, receives signals, and
-**logs what it would have done — placing zero orders.** Read those logs
-for a day. That's your flight simulator.
+The managed-trade tests use a deterministic fake venue and do not require live exchange orders.
 
 ---
 
-## 6. Hyperliquid + Rabby Wallet Setup
+## Configuration
 
-This is the part people get wrong, so it's spelled out click by click.
-We set up **testnet first** — fake money, real code. Only when that's
-proven do you repeat it on mainnet.
+Configuration is read from the process environment. A `.env` file is the conventional way to store it locally, but the file must be loaded by your shell, deployment tooling, or service manager.
 
-### 6.1 What the two keys are
+Never commit real credentials. Never paste real agent keys, API secrets, passphrases, or Riptide tokens into chats or issue reports.
 
-Hyperliquid uses a two-wallet trick, and it's genuinely good for you:
-
-| Wallet | What it is | What it can do | Where its key goes |
-|---|---|---|---|
-| **Master wallet** | Your real Rabby wallet holding the money | Everything — deposits, withdrawals, trading | Only its **address** goes in `.env`. The private key NEVER touches this computer. |
-| **Agent wallet** | A throwaway key created just for the bot | Trade only. **Cannot withdraw. Cannot touch your funds.** | Its private key goes in `.env`. This is the key the robot signs with. |
-
-So the robot gets a key that can place orders but is locked out of your
-money. This is the whole point of the design.
-
-### 6.2 Testnet walkthrough (do this first)
-
-**Step 1 — Install Rabby.**
-Browser extension from [rabby.io](https://rabby.io). Chrome, Brave, or
-Firefox.
-
-**Step 2 — Create a wallet.**
-"Create a new wallet." Write the seed phrase on **paper**. Not a
-screenshot, not a note app. Paper. You'll never need this phrase for
-the bot, but it's your master key — lose it, lose everything.
-
-**Step 3 — Get test money.**
-Go to `https://app.hyperliquid-testnet.xyz`. Connect Rabby. Click
-**Deposit** → there's a faucet/test-fund option that gives you free
-test USDC. (Testnet money is worthless; that's the point.)
-
-**Step 4 — Create the agent wallet.**
-On the testnet site: **API** tab (top right) → **Approve Agent** (or
-"Generate API wallet"). Hyperliquid creates a new agent key and shows
-you its **private key**. Rabby will pop up asking you to sign —
-approve it.
-
-**Step 5 — Copy the two values.**
-- The agent's **private key** (long hex string starting `0x...`) →
-  this becomes `HYPERLIQUID_AGENT_KEY`
-- Your **master wallet's address** (Rabby → account details → copy
-  address, starts `0x...`) → this becomes `HYPERLIQUID_MASTER_ADDRESS`
-
-**Step 6 — Set testnet mode.**
-`HYPERLIQUID_TESTNET=true` in `.env`. Done. Start trading with fake
-money.
-
-### 6.3 Mainnet (real money) — only after testnet proves out
-
-Identical steps, three differences:
-
-1. Use `https://app.hyperliquid.xyz` (the real site).
-2. Fund for real: buy USDC on any exchange → withdraw it **on the
-   Arbitrum network** to your Rabby master address → deposit into
-   Hyperliquid from the site. (Hyperliquid only accepts Arbitrum USDC.)
-3. In `.env`: `HYPERLIQUID_TESTNET=false`.
-
-**Then, before going live:**
-
-- Leave `DRY_RUN=true` for at least a full day of live signals.
-- Then `DRY_RUN=false` with a small `BANKROLL_USD`.
-- Watch `RiptideExecutor.Status.print()` like a hawk for the first week.
-
-### 6.4 Rules that keep you from getting robbed
-
-- **The seed phrase never goes in `.env`.** Only the agent key does.
-  If any tool asks for your seed phrase, it's a scam, full stop.
-- **The agent key is a live trading key.** Anyone who has it can open
-  and close positions with your margin. Treat it like a loaded weapon:
-  `.env` only, never in git, never in Slack, never in a screenshot.
-- **Add `.env` to `.gitignore`** (it already is — verify).
-- Agents on Hyperliquid **cannot withdraw**. If a key leaks, your
-  maximum loss is the margin currently in open trades. That's the fire
-  extinguisher.
-
----
-
-## 7. Getting a Token from the Riptide API
-
-The executor needs a password to hear the server's predictions. That
-password is a **bearer token**, and it's issued by the server itself.
-
-### 7.1 Ask whoever runs the server, or run this yourself
-
-On the **server machine** (the one running the Riptide API on port
-4003):
+### Minimal dry-run configuration
 
 ```bash
-mix riptide_api.create_client --name my-executor
-```
-
-It prints something like:
-
-```
-API client created: my-executor
-
-Bearer token (shown ONCE — store it now):
-
-    Kj8mP2qR7vN4xC9bL1sT6wZ3yH5fD0gA8eU2iO7pQ4r
-
-Usage:
-    curl -H "Authorization: Bearer <token>" http://localhost:4003/api/v1/predictions
-```
-
-### 7.2 The rules of the token
-
-- **It is shown exactly once.** Copy it immediately. If you lose it,
-  revoke and issue a new one — there is no "remind me."
-- It goes into `.env` as `RIPTIDE_API_TOKEN=...`.
-- No token in `.env` = the executor starts completely dormant. It won't
-  crash, won't connect, won't do anything. That's deliberate, so the
-  executor can sit inside the server's own codebase harmlessly.
-- A revoked token dies everywhere at once — websocket and web API both
-  check the same list.
-
-### 7.3 Tell the executor where the server is
-
-`.env` also needs the server's websocket address:
-
-```
-RIPTIDE_WS_URL=ws://SERVER_IP_OR_HOSTNAME:4003/executor/websocket
-```
-
-Same machine? `ws://localhost:4003/executor/websocket`. Different
-machine? Use its IP or hostname.
-
-### 7.4 Prove it works
-
-Start the executor. Within seconds of connecting you should see in the
-log:
-
-```
-Feed: connected to central server
-Feed: joined predictions:futures — live, waiting for ladders
-```
-
-No lines like that = wrong URL or wrong token. Check those two before
-anything else.
-
----
-
-## 8. The .env File — Every Line Explained
-
-The executor reads one file: `.env` at the **umbrella root** (the top
-folder of the project). Create it by copying the example and filling it
-in. Lines starting with `#` are comments — they do nothing, they're
-just for you.
-
-```bash
-# ═══════════════════════════════════════════════════════════════
-#  RIPTIDE EXECUTOR CONFIGURATION
-#  Copy this whole file to .env and fill in the values.
-#  NEVER commit this file. NEVER paste it into a chat.
-# ═══════════════════════════════════════════════════════════════
-
-# ── 1. THE SERVER CONNECTION ───────────────────────────────────
-# The password that lets this executor hear predictions.
-# Get it from the server admin (see README section 7).
-# Shown once when created. Without it, the executor stays asleep.
-RIPTIDE_API_TOKEN=paste-your-token-here
-
-# Where the server lives. Same machine → localhost. Remote → its IP.
-RIPTIDE_WS_URL=ws://localhost:4003/executor/websocket
-
-# Which prediction stream to join. The executor now listens to
-# futures AND spot anchors (spot anchors are traded on futures).
+RIPTIDE_API_TOKEN=paste-token-here
+RIPTIDE_WS_URL=wss://api.riptideintel.com
 MARKET=futures
 
-# ── 2. THE BIG RED SWITCH ──────────────────────────────────────
-# true  = DRY RUN. Receives and logs everything, sends NO orders. DEFAULT.
-# false = LIVE. Real orders. Real money. Double-check everything first.
 DRY_RUN=true
-
-# ── 3. WHICH EXCHANGE ──────────────────────────────────────────
-# "hyperliquid" or "kucoin"
 VENUE=hyperliquid
-
-# ── 4. MONEY SETTINGS ──────────────────────────────────────────
-# The capital base used for sizing math. NOT read from the exchange —
-# this is the number you declare. Start small on mainnet.
-BANKROLL_USD=10000
-
-# Maximum bet fraction. Kelly's suggestion can never exceed this.
-# 0.2 = never risk more than 20% of bankroll on one trade.
-KELLY_CAP=0.2
-
-# Hard ceiling on position size in BTC, no matter what the math says.
-MAX_POSITION_BTC=0.5
-
-# ── 5. HYPERLIQUID ─────────────────────────────────────────────
-# true  = testnet (fake money). START HERE.
-# false = mainnet (real money).
 HYPERLIQUID_TESTNET=true
 
-# The agent wallet's PRIVATE key (0x...). Trade-only, cannot withdraw.
-# From Rabby + Hyperliquid API tab. See README section 6.
-HYPERLIQUID_AGENT_KEY=0x-your-agent-private-key
+TRADE_MODE=ladder
+MAX_MULTIPLIER=4.5
+```
 
-# Your master wallet's ADDRESS (0x...). Public info — safe to share.
-# This is the account the robot trades on behalf of.
-HYPERLIQUID_MASTER_ADDRESS=0x-your-master-wallet-address
+With `DRY_RUN=true`, fresh ladders are journaled and closed as dry runs without sending entry orders.
 
-# Leverage. 10x isolated is the default. Each trade locks its own
-# margin; a liquidation eats one trade, never the account.
+Manual emergency commands are separate from automatic trading: `flatten/1` and `protect/2` can still send real orders when invoked explicitly.
+
+### Live Hyperliquid configuration
+
+```bash
+RIPTIDE_API_TOKEN=paste-token-here
+RIPTIDE_WS_URL=wss://api.riptideintel.com
+MARKET=futures
+
+DRY_RUN=false
+VENUE=hyperliquid
+HYPERLIQUID_TESTNET=false
 HYPERLIQUID_LEVERAGE=10
 
-# ── 6. KUCOIN (only if VENUE=kucoin) ───────────────────────────
-# From KuCoin → API Management → Create API (V2 keys, with passphrase).
-# Bind the API key to your server's IP address.
-KUCOIN_API_KEY=
-KUCOIN_API_SECRET=
-KUCOIN_API_PASSPHRASE=
-KUCOIN_LEVERAGE=5
+TRADE_MODE=ladder
+MAX_MULTIPLIER=4.5
+MIN_UNIT_BTC=0.001
+MAX_POSITION_BTC=100.0
 
-# ── 7. STORAGE (usually leave alone) ───────────────────────────
-# Where the trade journal is written. One folder, four files,
-# survives restarts.
+HYPERLIQUID_LONG_MASTER_ADDRESS=0x-long-master-address
+HYPERLIQUID_LONG_AGENT_KEY=0x-long-agent-private-key
+
+HYPERLIQUID_SHORT_MASTER_ADDRESS=0x-short-master-address
+HYPERLIQUID_SHORT_AGENT_KEY=0x-short-agent-private-key
+
 LEDGER_DIR=priv/ledger
 ```
 
-### 8.1 Minimal starter file (testnet, dry-run — copy this)
+For testnet, keep `HYPERLIQUID_TESTNET=true` and use agents approved on testnet. For mainnet, set it to `false` and use mainnet agents. The agent keys and this setting must refer to the same Hyperliquid environment.
+
+Hyperliquid leverage is set to **isolated** before each entry. The default is 10x.
+
+### Live KuCoin configuration
 
 ```bash
-RIPTIDE_API_TOKEN=your-token-from-the-server
-RIPTIDE_WS_URL=ws://localhost:4003/executor/websocket
+RIPTIDE_API_TOKEN=paste-token-here
+RIPTIDE_WS_URL=wss://api.riptideintel.com
 MARKET=futures
-DRY_RUN=true
-VENUE=hyperliquid
-HYPERLIQUID_TESTNET=true
-HYPERLIQUID_AGENT_KEY=0x-your-agent-key
-HYPERLIQUID_MASTER_ADDRESS=0x-your-master-address
-BANKROLL_USD=10000
+
+DRY_RUN=false
+VENUE=kucoin
+
+TRADE_MODE=ladder
+MAX_MULTIPLIER=4.5
+MIN_UNIT_BTC=0.001
+MAX_POSITION_BTC=100.0
+
+KUCOIN_API_KEY=your-api-key
+KUCOIN_API_SECRET=your-api-secret
+KUCOIN_API_PASSPHRASE=your-api-passphrase
+KUCOIN_SYMBOL=XBTUSDTM
+KUCOIN_LEVERAGE=5
+
+LEDGER_DIR=priv/ledger
 ```
 
-That's a complete, safe, sleeping-until-signals configuration.
-Everything else has sensible defaults.
-
-### 8.2 How the file gets loaded
-
-You don't need to `source` it or export anything. The project reads
-`.env` automatically at startup (see `config/config.exs`). Change the
-file → restart the executor → new values apply.
-
-### 8.3 The golden progression
-
-```text
-Day 1-3:   DRY_RUN=true,  TESTNET=true     → watch it think
-Day 4-7:   DRY_RUN=false, TESTNET=true     → watch it trade fake money
-Week 2:    DRY_RUN=false, TESTNET=false, small BANKROLL_USD
-Later:     raise BANKROLL_USD only when the scoreboard earns it
-```
-
-Never skip steps. Each step exists because someone skipped it before.
+Use KuCoin V2 API credentials with General and Trade permissions only. Do not enable withdrawals on a trading key.
 
 ---
 
-## 9. Running It
+## Environment variable reference
+
+### Riptide connection
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RIPTIDE_API_TOKEN` | None | Authentication token for the central feed. If unset, the application starts no workers and remains dormant. |
+| `RIPTIDE_WS_URL` | `ws://localhost:4003` | Central Riptide websocket server. |
+| `MARKET` | `futures` | Primary prediction topic. The executor also joins `predictions:spot`; setting this does not disable spot ladders. |
+
+An invalid token does not crash the application tree. The feed logs connection failures and retries every five seconds.
+
+### Trading controls
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DRY_RUN` | `true` | `true` journals without automatic orders; `false` enables live execution. |
+| `VENUE` | `hyperliquid` | Exchange adapter: `hyperliquid` or `kucoin`. |
+| `TRADE_MODE` | `ladder` | `ladder`, or one tier: `3h`, `6h`, `12h`, `24h`, `2d`. |
+| `MAX_MULTIPLIER` | `7.5` | Maximum multiplier used for position sizing. |
+| `MIN_UNIT_BTC` | `0.001` | Minimum BTC quantity after sizing. |
+| `MAX_POSITION_BTC` | `100.0` | Maximum BTC quantity after sizing and flooring. |
+
+`MAX_UNITS` is not read by the current code. Use `MAX_MULTIPLIER`.
+
+The executor does not use declared bankroll or Kelly-cap environment variables. In particular, `BANKROLL_USD` and `KELLY_CAP` are not current configuration knobs.
+
+### Hyperliquid
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HYPERLIQUID_TESTNET` | `true` | Selects testnet unless explicitly set to `false`. |
+| `HYPERLIQUID_LEVERAGE` | `10` | Isolated leverage requested before entries. |
+| `HYPERLIQUID_LONG_MASTER_ADDRESS` | None | Master account for bullish trades. |
+| `HYPERLIQUID_LONG_AGENT_KEY` | None | Agent private key for the LONG master. |
+| `HYPERLIQUID_SHORT_MASTER_ADDRESS` | None | Master account for bearish trades. |
+| `HYPERLIQUID_SHORT_AGENT_KEY` | None | Agent private key for the SHORT master. |
+
+The master address is public account information. The agent key is private and must be protected.
+
+### KuCoin
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KUCOIN_API_KEY` | None | KuCoin Futures API key. |
+| `KUCOIN_API_SECRET` | None | KuCoin Futures API secret. |
+| `KUCOIN_API_PASSPHRASE` | None | KuCoin V2 API passphrase. |
+| `KUCOIN_SYMBOL` | `XBTUSDTM` | Linear USDT-margined BTC futures contract. |
+| `KUCOIN_LEVERAGE` | `5` | Leverage sent with KuCoin orders. |
+| `KUCOIN_BASE_URL` | KuCoin Futures API | Optional endpoint override. |
+
+### Storage and market data
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LEDGER_DIR` | `priv/ledger` | Directory containing durable DETS ledger files. |
+| `BINANCE_FAPI_URL` | Binance Futures API | Optional override for minute-bar and historical-kline requests, primarily for tests or stubs. |
+
+Use a persistent ledger directory in production.
+
+---
+
+## Starting the executor
+
+Load the environment, then start an interactive session:
 
 ```bash
-# from the umbrella root
 iex -S mix
 ```
 
-What you'll see on a healthy start:
+The included `.iex.exs` provides:
 
-```
-MarketFeed: connected, first bar in <60s
-Feed: connected to central server
-Feed: joined predictions:futures — live, waiting for ladders
+```elixir
+alias RiptideExecutor, as: R
 ```
 
-Then, when a signal arrives:
+Start with:
 
-```
-═══ LADDER ACCEPTED ═══
-bullish futures @ \$80901.8
-  3h: SL 0.235%  TP2 0.286%  ...
-ManagedTrade: ⏳ QUEUED bullish BTCUSDT — awaiting anchor bar close
-ManagedTrade: OPEN bullish BTCUSDT
-  qty 0.020 BTC @ \$80879.00   kelly 0.186
-  capital at risk \$380.13   stop trigger \$80688.93
+```elixir
+R.help()
 ```
 
-When a trade takes profit:
+Useful initial checks:
 
+```elixir
+R.testnet?()
+R.oracle()
+R.status()
+R.balance()
+R.positions()
+R.track()
 ```
-ManagedTrade: 💰 BANK 3h @ \$81110.20  +1.0R  stop → \$80994.60
-```
 
-When a trade ends:
-
-```
-ManagedTrade: ═ CLOSED — final_expiry @ \$81154.00  +0.8R on the exit, TOTAL +1.8R
-```
-
-**Leaving:** Ctrl+C twice. Open trades keep their exchange-side stop
-orders — the exchange holds the stop even while you're logged out.
-Restart anytime; the journal picks up where it left off.
-
-**Live code changes while running:** type `recompile` in the IEx prompt.
+If `RIPTIDE_API_TOKEN` is unset, the supervision tree starts with no children. This allows the same codebase to remain dormant on hosts that should not trade.
 
 ---
 
-## 10. Basic Operations — The Command Cheat Sheet
+## Signal acceptance and deduplication
 
-Type these inside the running `iex` session. These are the only
-commands a normal operator needs.
+The feed is treated as at-least-once delivery. Reconnects and channel joins can therefore deliver the same ladder again.
 
-### See everything at once
-
-```elixir
-RiptideExecutor.Status.print()
-```
-
-```
-╔══════════════════════════════════════════════════════════╗
-║  🎛️  RIPTIDE EXECUTOR
-║  Oracle   ✅ ALIVE
-║     last bar 2026-10-28T04:54:00Z (31s ago)
-║     close    \$80930.00
-║  ▸ OPEN TRADES (1)
-║  🔶 2026-10-28T01:45:00Z  [ladder]
-║     tier 1  3h   bar 109/180
-║     pos  0.02 BTC   banked +0.0R
-║     entry \$80879.00   price \$80930.00   stop \$80688.93
-║     [████████████░░░░░░░░]
-╚══════════════════════════════════════════════════════════╝
-```
-
-Icons: ⏳ waiting to enter · 🔶 in trade, nothing banked · 🟢 in
-trade, profit locked · 💀 **books say open but no process is running —
-run Reconcile**.
-
-### The money questions
+A ladder’s identity is:
 
 ```elixir
-# How much money do I have (perps + spot, Hyperliquid's two books)?
-RiptideExecutor.Hyperliquid.Venue.print_balance()
-
-# What positions does the exchange actually hold right now?
-RiptideExecutor.Hyperliquid.Venue.print_positions()
-
-# Am I winning? Every closed trade, summed.
-RiptideExecutor.TrackRecord.print()
+{symbol, market_type, anchor_ts}
 ```
 
-### The detective (run this after ANY crash or restart)
+The executor:
 
-```elixir
-RiptideExecutor.Reconcile.run()
-```
+1. Drops ladders already present in the durable seen-set.
+2. Trades fresh ladders whose anchor is between zero and 120 seconds old.
+3. Marks stale ladders as seen without trading them.
+4. Marks fresh ladders as seen before handing them to the trade engine.
 
-It compares the books against reality and fixes bookkeeping ghosts,
-then shouts loudly if real money is sitting somewhere with no manager.
-**Make this a reflex: restart → `Reconcile.run()` → `Status.print()`.**
+This deliberately favors losing at most one signal during a crash over executing a signal twice.
 
-### Look inside one trade
-
-Every trade is keyed by `{symbol, market, anchor_timestamp}`. Grab the
-key from `Status.print()`, then:
-
-```elixir
-key = {"BTCUSDT", "futures", "2026-10-28T01:45:00Z"}
-
-RiptideExecutor.Ledger.get_trade(key)     # the trade's full record
-RiptideExecutor.Ledger.fills(key)         # every fill, in order
-RiptideExecutor.Ledger.event_log(key)     # the play-by-play of decisions
-RiptideExecutor.Ledger.trade_keys()       # all trades ever
-```
-
-The event log is the black-box recorder. After any weird outcome,
-`event_log` tells you exactly what the trade machine saw and did, in
-order.
+The seen-set has no TTL or automatic pruning. Preserve it when moving or restoring the ledger so restarts do not replay old trades.
 
 ---
 
-## 11. Safety Rules the Code Enforces
+## Entry protocol
 
-These are not suggestions. They are hard rules baked into
-`managed_trade.ex`, and knowing them tells you what the robot will
-never do:
+An on-time trade initially enters a queued state and sends no orders.
 
-1. **It never trades without a stop.** If the exchange refuses the
-   stop order, the robot immediately sells the position back. It will
-   not hold an unprotected position for even one poll cycle.
-2. **The new stop goes up BEFORE the old one comes down.** If
-   re-placing the stop fails mid-move, the old stop stays standing.
-   There is no moment where a position has zero stops.
-3. **It never doubles into the same signal.** Every signal has a
-   fingerprint (symbol + market + timestamp). Seen once = never again,
-   and the memory survives restarts (it's on disk).
-4. **A crashed trade never re-opens itself.** If the robot restarts
-   mid-trade, it refuses to re-enter and flags the situation for a
-   human instead of blindly re-buying.
-5. **It only records exits that actually happened.** The books can't
-   show a close the exchange didn't execute. A failed exit retries
-   until it works.
-6. **Every signal trades — but sizing reacts.** A candle closing
-   against the direction doesn't skip the trade; it halves the size.
-   Bad omen = smaller bet, never a missed event.
-7. **Isolated margin only.** A liquidation can eat one trade's margin,
-   never the account.
+When the anchor candle closes:
+
+- A close against the signal direction is **absorbed**.
+- A close in favor of the signal, or exactly at the reference entry, is not absorbed.
+- The trade then proceeds to sizing and entry.
+
+For late registration, the executor requests the historical anchor close from Binance:
+
+- A valid close produces the normal absorbed/not-absorbed decision.
+- An unavailable close produces an `absorbed: nil` reporting value and entry proceeds using the broadcast multiplier.
+
+A missing historical verdict is therefore not a skip condition.
+
+Deadzone signals are different: if the ladder contains a numeric `ofi` with absolute value at most `0.05`, the trade closes as `:deadzone_skip` without orders.
 
 ---
 
-## 12. When Something Goes Wrong
+## Position sizing
 
-| Symptom | Meaning | What to do |
-|---|---|---|
-| Nothing in logs after start | Wrong token or wrong websocket URL | Check `RIPTIDE_API_TOKEN` and `RIPTIDE_WS_URL` |
-| `Feed: connected` but no trades for a long time | Normal — signals are intermittent (~15/day) | Patience, or check the server is emitting |
-| `Oracle: DOWN` in Status | Can't reach Binance for prices | Check network. Trades will coast on last price; fix soon |
-| 💀 NOT RUNNING in Status | Books say open, process is gone (usually after a crash) | `RiptideExecutor.Reconcile.run()` — then follow its report |
-| `🛑 REFUSING to re-open` in logs | The robot restarted mid-trade and refused to re-buy (by design) | Run Reconcile; manually handle the exchange position |
-| `🛑🛑 POSITION UNPROTECTED, MANUAL INTERVENTION REQUIRED` | Both the stop placement AND the emergency flatten failed | **Act now.** Open the Hyperliquid site, close the position by hand |
-| `Invalid nonce` (should never appear anymore) | Fixed bug; if you ever see it, report it | — |
-| Trades won on the exchange but scoreboard says big loss | An old bug booked $0 fill prices; now fixed | Correct old records via `Ledger.update_trade/2` |
+Sizing uses the live bankroll read from the relevant venue account at signal time.
 
-**The universal first response to anything weird:**
+For Hyperliquid:
 
-```elixir
-RiptideExecutor.Reconcile.run()
-RiptideExecutor.Status.print()
-```
+- Bullish trades read the LONG wallet.
+- Bearish trades read the SHORT wallet.
+- The combined perps account value and spot USDC value form the available portfolio total used by the sizing path.
 
-Then read the logs. Every important action is logged in full sentences.
+For KuCoin, the available USDT balance is used.
 
----
-
-## 13. Appendix: Where the Predictions Come From
-
-The executor subscribes to Riptide's proprietary API. The heavy lifting happens on the private server,
-The purpose of the client is simply to automated and manage complex trades
-
----
-
-## 14. Command Reference — Everything You Can Run
-
-There are two places you run things:
-
-- **From the terminal (bash):** starting, stopping, compiling, testing.
-- **From inside the running program (IEx):** checking status, reading the
-  books, fixing problems. You get into IEx by starting the program with
-  `iex -S mix` — everything you type at the `iex>` prompt goes straight
-  to the live trading system.
-
----
-
-### 14.1 From the terminal (bash)
-
-| Command | What it does |
-|---|---|
-| `mix deps.get` | Downloads all the libraries the first time |
-| `mix compile` | Builds the code. Run after pulling changes |
-| `iex -S mix` | **Starts the executor.** This is the main command |
-| `mix test` | Runs the automated test suite (safe — uses the fake venue, no money) |
-
-There is nothing else you need from bash. Everything below happens
-inside IEx.
-
----
-
-### 14.2 Inside IEx — the daily drivers
-
-These are the commands an operator uses every day. Type them at the
-`iex>` prompt and press Enter.
-
-#### See what's happening
-
-```elixir
-# THE dashboard. Heartbeat health + every open trade + progress bars.
-RiptideExecutor.Status.print()
-
-# The scoreboard. All closed trades: wins, losses, total R, total dollars.
-RiptideExecutor.TrackRecord.print()
-```
-
-#### The money questions
-
-```elixir
-# Account balance — perps AND spot, both books, with a grand total.
-RiptideExecutor.Hyperliquid.Venue.print_balance()
-
-# What positions the exchange actually holds right now.
-RiptideExecutor.Hyperliquid.Venue.print_positions()
-
-# Just the numbers, no pretty box (for scripts):
-RiptideExecutor.TrackRecord.summary()
-RiptideExecutor.Hyperliquid.Venue.balance_detail()
-```
-
-#### The detective — run after ANY restart or crash
-
-```elixir
-# Compares the books vs running processes vs the exchange.
-# Closes bookkeeping ghosts, shouts about real orphaned money.
-RiptideExecutor.Reconcile.run()
-```
-
-**Make this a reflex: restart → `Reconcile.run()` → `Status.print()`.**
-
-#### The heartbeat's health
-
-```elixir
-# Is the per-minute price feed alive? nil price / failures = problems.
-RiptideExecutor.MarketFeed.status()
-```
-
----
-
-### 14.3 Inside IEx — reading the books (Ledger)
-
-Every trade is keyed by `{symbol, market, anchor_timestamp}`. Get keys
-from `Status.print()` or `trade_keys/0`, then plug them in.
-
-```elixir
-# List every trade ever recorded (the keys).
-RiptideExecutor.Ledger.trade_keys()
-
-# List only trades whose books still say OPEN.
-RiptideExecutor.Ledger.open_trades()
-
-# One trade's full record — sizing, outcome, timestamps.
-RiptideExecutor.Ledger.get_trade(key)
-
-# One trade's fills in order: entry → banks → exit.
-RiptideExecutor.Ledger.fills(key)
-
-# One trade's play-by-play: every decision the machine made, in order.
-# THE black-box recorder. Read this first after anything weird.
-RiptideExecutor.Ledger.event_log(key)
-```
-
-Example with a real key:
-
-```elixir
-key = {"BTCUSDT", "futures", "2026-10-28T01:45:00Z"}
-RiptideExecutor.Ledger.event_log(key)
-```
-
----
-
-### 14.4 Inside IEx — peeking inside a live trade
-
-```elixir
-# The live walk state of one running trade (or {:error, :not_running}).
-RiptideExecutor.ManagedTrade.state(key)
-
-# Which venue adapter is live right now.
-RiptideExecutor.TradeEngine.venue_module()
-```
-
----
-
-### 14.5 Inside IEx — manual interventions (handle with care)
-
-These place REAL orders when `DRY_RUN=false`. They exist for one
-reason: recovering from the rare case where a trade process died and
-the position needs human hands. **If you're not fixing an incident,
-don't touch these.**
-
-```elixir
-# Close a position by hand (reduce-only market sell of 0.01 BTC):
-{:ok, ref} =
-  RiptideExecutor.Hyperliquid.Venue.place_market(
-    %{side: :sell, qty: 0.01, reduce_only: true, tag: :exit}
-  )
-
-# Check whether that manual order filled, and at what price:
-RiptideExecutor.Hyperliquid.Venue.order_status(ref)
-
-# Place a protective stop by hand (side/qty/trigger to match the position):
-RiptideExecutor.Hyperliquid.Venue.place_stop(
-  %{side: :sell, qty: 0.01, trigger_price: 80750.0, tag: :stop}
-)
-```
-
-After a manual close, **fix the books** so the scoreboard stays honest:
-
-```elixir
-key = {"BTCUSDT", "futures", "2026-10-28T01:45:00Z"}
-
-RiptideExecutor.Ledger.record_fill(key, :stop_exit, %{price: 80885.3, qty: 0.01})
-
-RiptideExecutor.Ledger.close_trade(key, %{
-  total_r: 0.63,
-  ending: :manual_close,
-  closed_at: DateTime.utc_now(),
-  note: "closed by hand after X — one-line reason here"
-})
-```
-
----
-
-### 14.6 Inside IEx — Hyperliquid diagnostics
-
-You should never need these. They exist for the day something breaks in
-the signing or account plumbing, so whoever is debugging has lights.
-
-```elixir
-# The agent wallet's public address (proves the key loads correctly).
-RiptideExecutor.Hyperliquid.Client.agent_address()
-
-# Raw account state from the exchange (perps).
-RiptideExecutor.Hyperliquid.Client.clearinghouse_state()
-
-# Raw account state (spot book).
-RiptideExecutor.Hyperliquid.Client.spot_clearinghouse_state()
-
-# Are we pointed at testnet or mainnet RIGHT NOW?
-RiptideExecutor.Hyperliquid.Client.testnet?()
-```
-
----
-
-### 14.7 The operator's daily routine
+Conceptually:
 
 ```text
-Morning:
-  1. iex -S mix                        (if not already running)
-  2. RiptideExecutor.Status.print()    — anything 💀? Oracle alive?
-  3. RiptideExecutor.TrackRecord.print() — how did yesterday do?
+close_mult = 0.5 when absorbed, otherwise the ladder's close_mult
+quiet_mult = the ladder's quiet_mult
 
-After ANY crash or restart:
-  1. RiptideExecutor.Reconcile.run()
-  2. RiptideExecutor.Status.print()
+units = min(close_mult × quiet_mult, MAX_MULTIPLIER)
 
-Before walking away from the desk:
-  1. RiptideExecutor.Status.print()    — confirm nothing needs attention
-  2. Ctrl+C, Ctrl+C                     (exchange-side stops stay armed)
+quantity = live_bankroll × units / 100 / reference_price
+quantity = max(quantity, MIN_UNIT_BTC)
+quantity = min(quantity, MAX_POSITION_BTC)
 ```
 
-That's the whole management surface. If a command isn't in this list,
-it's either internal machinery (the walk uses it, you don't) or a test
-helper — you don't need it to operate the system.
+Missing or invalid ladder multipliers default to `1.0`.
+
+The stop distance does not divide into position sizing. The multiplier determines the bet size; the stop determines the loss measured if the stop fires.
+
+If the venue bankroll is unavailable or zero, the ladder is not traded.
 
 ---
 
-*Questions? Read the module's own documentation first — every file in
-this codebase is documented in plain language at the top
-(`@moduledoc`). In IEx, `h RiptideExecutor.ManagedTrade` prints it.*
+## Initial risk
+
+Immediately after entry, the executor computes risk from the actual entry fill and the shortest tier’s stop percentage:
+
+```text
+risk_per_btc = actual_entry × tier_1_sl_pct / 100
+initial_stop = actual_entry - direction × risk_per_btc
+capital_risked = risk_per_btc × initial_quantity
+```
+
+The entry protocol places the protective stop first and the bank limit second.
+
+If the initial stop placement fails:
+
+1. The executor attempts to flatten the whole position immediately.
+2. If that flatten succeeds, the trade closes as `:stop_lost`.
+3. If the flatten also fails, the ledger remains open and the incident is logged for manual reconciliation.
+
+A failed bank-limit placement is less severe: the position continues with its stop but without that bank rung.
+
+---
+
+## Trade modes
+
+### Full ladder mode
+
+```bash
+TRADE_MODE=ladder
+```
+
+Tiers are sorted by their bar budgets, shortest first.
+
+The walk:
+
+- Banks half the remaining position at the current tier’s TP2.
+- Ratchets the stop according to that tier’s half-TP2 level.
+- Advances through tiers without resetting the absolute bar counter.
+- Escalates or exits when tier timeouts are reached.
+- Banks the final tier once and lets the remainder ride to final expiry.
+
+### Single-tier mode
+
+```bash
+TRADE_MODE=3h
+```
+
+Accepted tier values are:
+
+```text
+3h
+6h
+12h
+24h
+2d
+```
+
+Single-tier mode:
+
+- Uses that tier’s stop for initial risk.
+- Banks half at TP1, defined as half the TP2 distance.
+- Moves the stop to breakeven.
+- Leaves the remaining half to full TP2.
+- Markets out at close if the tier times out.
+
+Change the mode for new signals from IEx:
+
+```elixir
+RiptideExecutor.TradeEngine.set_trade_mode(:ladder)
+RiptideExecutor.TradeEngine.set_trade_mode("3h")
+RiptideExecutor.TradeEngine.set_trade_mode("6h")
+RiptideExecutor.TradeEngine.set_trade_mode("12h")
+RiptideExecutor.TradeEngine.set_trade_mode("24h")
+RiptideExecutor.TradeEngine.set_trade_mode("2d")
+```
+
+Mode changes do not alter trades already running.
+
+---
+
+## Polling, pulses, and exits
+
+Open trades receive:
+
+- A venue-status poll every five seconds.
+- A market-data pulse at each minute boundary.
+
+Minute pulses advance the absolute bar counter. If Binance price retrieval fails, a pulse can carry no new price; bar counting still advances using the last known price.
+
+During normal polling:
+
+1. A missing stop is replaced before other checks.
+2. A filled stop ends the trade.
+3. A filled bank advances the walk.
+4. Otherwise, polling continues.
+
+If both stop and bank appear filled in the same polling pass, the stop wins. This is deliberately pessimistic.
+
+Timeout and expiry exits use reduce-only market orders. If the venue rejects an exit because its actual position differs from the executor’s books, the executor reads the venue position and:
+
+- Closes gracefully if the position has netted away.
+- Exits only the real remainder if partially netted.
+- Retries if the full position still exists and the venue is readable.
+- Keeps retrying when the venue position is temporarily unreadable.
+
+---
+
+## R and dollar accounting
+
+R is normalized by the initial position and risk. A full initial-position stop-out is therefore exactly `-1R`, regardless of BTC size.
+
+Banked R accumulates as portions of the position close. The final outcome is:
+
+```text
+total_r = banked_r + exit_r
+```
+
+Dollar P&L for reporting is:
+
+```text
+pnl_usd = total_r × capital_risked
+```
+
+Closed trades retain their ending class, entry data, multipliers, units, capital risked, account side, mode, fills, and event journal where applicable.
+
+The track record reports:
+
+- Total and mean R.
+- Wins, losses, scratches, and win rate.
+- Best and worst trades.
+- Capital risked and dollar P&L.
+- Results grouped by ending.
+- Recent daily R.
+- Average hold time where timestamps permit.
+
+Trades without `capital_risked`, such as dry runs and deadzone skips, contribute no dollar P&L.
+
+---
+
+## Operator commands
+
+### Reading and monitoring
+
+```elixir
+R.help()
+R.status()
+R.track()
+R.balance()
+R.positions()
+R.oracle()
+R.testnet?()
+```
+
+| Command | Purpose |
+|---|---|
+| `R.status()` | Open trades, live walk state, tier progress, and oracle health |
+| `R.track()` | Closed-trade scoreboard |
+| `R.balance()` | Available wallet balances; Hyperliquid reports each configured side |
+| `R.positions()` | Actual open venue positions |
+| `R.oracle()` | Minute-bar feed health |
+| `R.testnet?()` | Whether Hyperliquid is configured for testnet |
+
+### Ledger inspection
+
+```elixir
+R.keys()
+R.open()
+R.trade(key)
+R.fills(key)
+R.log(key)
+R.state(key)
+```
+
+Use `R.keys()` or `R.open()` to obtain the full trade key required by the inspection commands.
+
+After anything unusual, read in this order:
+
+```elixir
+R.log(key)
+R.fills(key)
+R.trade(key)
+R.state(key)
+```
+
+The event log is the trade’s chronological decision journal.
+
+---
+
+## Restart and crash recovery
+
+Run reconciliation after every restart or crash:
+
+```elixir
+R.reconcile()
+R.status()
+R.positions()
+```
+
+Reconciliation classifies open ledger trades as:
+
+| Classification | Meaning | Action |
+|---|---|---|
+| Healthy | Ledger open and a live trade process exists | None |
+| Ghost | No live process and no venue position | Automatically closed as `:orphan` at 0R |
+| Orphan | No live process, but a venue position exists or the wallet is unreadable | Left open and reported loudly |
+
+Reconciliation does not automatically flatten orphaned positions.
+
+A trade process that crashes may be restarted under its transient restartPolicy. If the ledger already contains an entry fill, the restarted process refuses to stack another entry and leaves the record open for reconciliation.
+
+---
+
+## Emergency commands
+
+These commands can send real orders. They are intended for incident cleanup, not routine trading.
+
+### Flatten a live walking trade
+
+```elixir
+R.flatten(key)
+```
+
+When a live walking state is available, flattening:
+
+1. Determines the remaining quantity and direction.
+2. Sends a reduce-only market exit.
+3. Records the exit fill.
+4. Calculates exit R from banked journal entries and the remaining position.
+5. Closes the ledger as `:manual_close`.
+
+This bypasses automatic dry-run behavior.
+
+If the trade never entered, its books are closed without a position exit. If no live process exists, use venue positions and manual exchange controls to resolve the position.
+
+### Add a manual protective stop
+
+```elixir
+R.protect(key, price)
+```
+
+This places a stop for a live walking trade’s remaining position. A failed placement leaves the position unprotected and must be treated as an incident.
+
+---
+
+## Common operational checks
+
+### Nothing is connecting or trading
+
+Check that `RIPTIDE_API_TOKEN` is set. Without it, the executor is intentionally dormant.
+
+Repeated connection failures usually indicate an invalid token, incorrect websocket URL, unavailable server, or network problem. The feed retries automatically.
+
+### Ladders are logged but no automatic orders are sent
+
+Check:
+
+```elixir
+R.status()
+R.track()
+```
+
+Then verify:
+
+- `DRY_RUN` is not `true`.
+- The ladder was fresh and not a duplicate.
+- The signal was not in the deadzone.
+- The selected trade mode’s tier exists in the ladder.
+- The relevant venue bankroll was readable and positive.
+- The appropriate LONG or SHORT Hyperliquid credentials are configured.
+
+### A trade appears as `NOT RUNNING`
+
+Run:
+
+```elixir
+R.reconcile()
+R.status()
+R.positions()
+```
+
+Inspect its journal and fills before taking manual action.
+
+### The oracle is down
+
+```elixir
+R.oracle()
+```
+
+The minute-bar feed drives bar counting and current decision prices. A prolonged outage is an operational incident even if exchange connectivity remains available.
+
+A prediction-feed outage is different: existing trades continue to use market pulses and venue polling, while new signal delivery resumes through reconnect and fresh backfill.
+
+### Hyperliquid balance or position output omits a wallet
+
+Console reporting only enumerates configured LONG/SHORT credential pairs. Confirm both master-address and agent-key variables for the missing side.
+
+---
+
+## Durable ledger and backups
+
+The ledger uses four DETS tables:
+
+| Table | Contents |
+|---|---|
+| `exec_trades` | Trade records, status, reporting fields, and final outcomes |
+| `exec_fills` | Ordered entry, bank, and exit fills |
+| `exec_events` | Ordered state-machine and incident events |
+| `exec_seen` | Durable ladder deduplication set |
+
+Writes pass through one ledger process and are explicitly synchronized to disk. Reads can be performed directly by status and reporting tools.
+
+Back up the entire `LEDGER_DIR`, preferably while the executor is stopped. The trade history and the seen-set are both important:
+
+- Trade and fill history supports reporting and incident recovery.
+- Open records support reconciliation.
+- The seen-set prevents old ladders from being traded again after restoration.
+
+Do not treat the ledger directory as disposable application cache.
+
+---
+
+## Failure isolation
+
+The application uses independent supervision children where practical:
+
+- A prediction-feed outage does not restart open trades.
+- A venue or trade failure is isolated to the affected trade process where possible.
+- Ledger writes are serialized to prevent torn read-modify-write state.
+- Public Binance failures degrade price availability rather than intentionally crashing trades.
+- Historical Oracle failures return no verdict rather than crashing the entry path.
+
+A MarketFeed outage is still significant: minute-driven walk logic can stall until pulses resume. Monitor oracle health alongside trade state.
+
+---
+
+## Testing
+
+Run:
+
+```bash
+mix test
+```
+
+The managed-trade suite covers, among other behavior:
+
+- No entry before the anchor close.
+- Absorbed long and short entries.
+- Exact-boundary anchor closes.
+- Late registration with valid and unavailable Oracle results.
+- Multiplier scaling, caps, defaults, and BTC quantity floors.
+- Full ladder banking and stop ratcheting.
+- Stop outcomes before and after banks.
+- Timeout and final-expiry execution.
+- Deadzone skips.
+- Capital-risked and dollar-P&L reporting.
+
+`FakeVenue` provides deterministic order crossing without network access. Test ledger state is isolated under `priv/test_ledger` and wiped by the test setup.
+
+---
+
+## Migration checklist for existing installations
+
+Before deploying the current version:
+
+1. Replace the old single Hyperliquid credential pair with LONG and SHORT pairs.
+2. Assign the wallet used for bullish trades to `HYPERLIQUID_LONG_*`.
+3. Assign the wallet used for bearish trades to `HYPERLIQUID_SHORT_*`.
+4. Ensure each agent was approved for the correct master and the correct Hyperliquid network.
+5. Replace `MAX_UNITS` with `MAX_MULTIPLIER`.
+6. Remove reliance on `BANKROLL_USD` and `KELLY_CAP`; sizing uses live venue bankroll and multiplier-based risk.
+7. Confirm `TRADE_MODE` is either `ladder` or a supported tier.
+8. Confirm `HYPERLIQUID_TESTNET=false` only when using mainnet agents and intending real mainnet orders.
+9. Preserve `LEDGER_DIR` and its deduplication history.
+10. After startup, run:
+
+```elixir
+R.testnet?()
+R.balance()
+R.positions()
+R.reconcile()
+R.status()
+```
+
+Only then enable live trading with:
+
+```bash
+DRY_RUN=false
+```
+
+---
+
+## Production checklist
+
+Before leaving the executor unattended:
+
+- `DRY_RUN` has the intended value.
+- `VENUE` names the intended exchange.
+- Both Hyperliquid LONG and SHORT accounts are configured when using Hyperliquid.
+- Agent keys are trade-only and belong to the intended network.
+- KuCoin keys have no withdrawal permission when using KuCoin.
+- `MAX_MULTIPLIER`, `MIN_UNIT_BTC`, and `MAX_POSITION_BTC` have deliberate values.
+- `TRADE_MODE` matches the intended strategy.
+- `LEDGER_DIR` is persistent and backed up.
+- `R.oracle()` reports a healthy price feed.
+- `R.balance()` and `R.positions()` return the expected account state.
+- `R.reconcile()` has been run after the latest restart.
+- `R.status()` shows no unexpected open or non-running trades.
 

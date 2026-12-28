@@ -93,6 +93,14 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   what was signed and sent, which is how the duplicate-nonce
   incident was diagnosed in minutes rather than hours. Noise is
   accepted; opacity is not.
+
+  ## Accounts — one wallet per direction
+
+  Every signed call and every account read takes an `account`
+  map from RiptideExecutor.Accounts:
+  %{side: "LONG"|"SHORT", master: address, agent: key}. The
+  signing pipeline is identical for both; only the key material
+  and the queried user differ.
   """
 
   require Logger
@@ -131,21 +139,22 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   end
 
   @doc """
-  Perps account state (margin summary, asset positions) for `user`.
-  Defaults to the configured master address — an agent wallet signs,
-  but account state is read from the MASTER it acts for. The Venue's
-  balance/0 and positions/0 are thin views over this.
+  Perps account state (margin summary, asset positions) for the
+  account's master address — an agent wallet signs, but account
+  state is read from the MASTER it acts for. The Venue's
+  balance/2 and positions/2 are thin views over this.
   """
-  def clearinghouse_state(user \\ master_address()) do
-    case info(%{"type" => "clearinghouseState", "user" => user}) do
+  def clearinghouse_state(account) do
+    case info(%{"type" => "clearinghouseState", "user" => account.master}) do
       {:ok, state} -> {:ok, state}
       e -> e
     end
   end
 
   @doc """
-  The status of ONE order by oid. Response shape (pinned live
-  2026-10-28, after the walk froze on the wrong parse):
+  The status of ONE order by oid, queried against the account's
+  master address. Response shape (pinned live 2026-10-28, after the
+  walk froze on the wrong parse):
 
       %{"order" => %{"order" => %{...basic order, px, side...},
                      "status" => "open" | "filled" | "triggered" | ...}}
@@ -156,10 +165,14 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   ANY response containing an "order" key and passes it through
   whole; the Venue adapter does the level-parsing.
   """
-  def order_status(oid, user \\ master_address()) do
-    case info(%{"type" => "orderStatus", "user" => user, "oid" => oid}) do
+  def order_status(oid, account) do
+    case info(%{"type" => "orderStatus", "user" => account.master, "oid" => oid}) do
       # HL returns a single object: %{"order" => %{"order" => {...}, "status" => ...}}.
       {:ok, %{"order" => _} = resp} -> {:ok, resp}
+      # An instantly-filled IoC order is sometimes not queryable
+      # afterwards. Not an error — "no such resting order". Returned
+      # as a distinct tagged error so callers can stay quiet about it.
+      {:ok, %{"status" => "unknownOid"}} -> {:error, :unknown_oid}
       {:ok, other} -> {:error, {:unexpected, other}}
       e -> e
     end
@@ -171,7 +184,8 @@ defmodule RiptideExecutor.Hyperliquid.Client do
 
   @doc """
   Submits a signed action (order, cancel, updateLeverage — pair-list
-  shape per the Venue adapter's construction).
+  shape per the Venue adapter's construction), signed with the
+  given account's agent key.
 
   Returns {:ok, response} on status "ok" (the response body's shape
   depends on the action — orders carry %{"data" => %{"statuses" =>
@@ -182,10 +196,10 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   Signing happens BEFORE the transport call; a signing raise (bad
   key material) never reaches the network.
   """
-  def exchange(action) do
+  def exchange(action, account) do
     nonce = next_nonce()
 
-    with {:ok, sig} <- sign_action(action, nonce) do
+    with {:ok, sig} <- sign_action(action, nonce, account) do
       # Hand-rolled JSON for the action (order-preserving — see
       # moduledoc), Jason for the signature (order irrelevant).
       # Interpolated raw nonce — it's an integer, no quoting.
@@ -263,8 +277,8 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   # ==========================================================================
 
   @doc "The agent wallet's Ethereum-style address (keccak of the pubkey, last 20 bytes)."
-  def agent_address do
-    {:ok, pub} = ExSecp256k1.create_public_key(agent_key_bytes())
+  def agent_address(account) do
+    {:ok, pub} = ExSecp256k1.create_public_key(agent_key_bytes(account))
 
     "0x" <>
       (pub
@@ -275,7 +289,7 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   end
 
   @doc "Every intermediate hash of the signing preimage as hex — compare against the Python SDK step by step."
-  def debug_digest(action, nonce) do
+  def debug_digest(action, nonce, _account) do
     packed = mp(action)
 
     connection_id = ExKeccak.hash_256(packed <> <<nonce::unsigned-size(64)>> <> <<0x00>>)
@@ -299,11 +313,11 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   end
 
   @doc "The signature for an action+nonce — the raw return of the signing pipeline."
-  def debug_sign(action, nonce), do: sign_action(action, nonce)
+  def debug_sign(action, nonce, account), do: sign_action(action, nonce, account)
 
   @doc "The exact JSON body that WOULD be posted — diff against a known-good SDK request."
-  def debug_body(action, nonce) do
-    {:ok, sig} = sign_action(action, nonce)
+  def debug_body(action, nonce, account) do
+    {:ok, sig} = sign_action(action, nonce, account)
 
     ~s({"action":) <>
       encode_json(action) <>
@@ -319,18 +333,13 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   # HYPERLIQUID_TESTNET=false.
   def testnet?, do: System.get_env("HYPERLIQUID_TESTNET", "true") == "true"
 
-  # fetch_env! — a missing master address is a configuration error
-  # that must crash the calling operation loudly, never silently
-  # read account zero.
-  def master_address, do: System.fetch_env!("HYPERLIQUID_MASTER_ADDRESS")
-
   def base, do: if(testnet?(), do: @testnet, else: @mainnet)
 
   # === L1 action signing ===
 
   # The full signing pipeline — see the moduledoc's step-by-step.
-  # Every line is a hash boundary; debug_digest/2 exposes each one.
-  defp sign_action(action_pairs, nonce) do
+  # Every line is a hash boundary; debug_digest/3 exposes each one.
+  defp sign_action(action_pairs, nonce, account) do
     # 1+2. Pack the action, hash it with nonce and flavor byte.
     packed = mp(action_pairs)
 
@@ -349,7 +358,7 @@ defmodule RiptideExecutor.Hyperliquid.Client do
     digest = ExKeccak.hash_256(<<0x19, 0x01>> <> domain_sep <> struct_hash)
 
     # 7. Sign; v in the legacy 27/27+rec form HL expects.
-    {r, s, rec} = secp_sign(digest, agent_key_bytes())
+    {r, s, rec} = secp_sign(digest, agent_key_bytes(account))
 
     {:ok,
      %{
@@ -365,7 +374,9 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   # hashed hash-of-hashes per the EIP-712 domainSeparator formula.
   defp domain_separator do
     ExKeccak.hash_256(
-      ExKeccak.hash_256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)") <>
+      ExKeccak.hash_256(
+        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+      ) <>
         ExKeccak.hash_256("Exchange") <>
         ExKeccak.hash_256("1") <>
         <<1337::256>> <>
@@ -418,12 +429,13 @@ defmodule RiptideExecutor.Hyperliquid.Client do
 
   defp dec(bin), do: :binary.decode_unsigned(bin)
 
-  # The agent key: hex string, optional 0x prefix, case-insensitive —
-  # decode16! with :mixed accepts both. decode16! (bang) because a
-  # malformed key must crash THIS operation loudly, not produce a
-  # garbage signature downstream.
-  defp agent_key_bytes do
-    "0x" <> hexkey = System.fetch_env!("HYPERLIQUID_AGENT_KEY")
+  # The agent key comes from the account map (RiptideExecutor.Accounts).
+  # hex string, optional 0x prefix, case-insensitive — decode16!
+  # with :mixed accepts both. decode16! (bang) because a malformed
+  # key must crash THIS operation loudly, not produce a garbage
+  # signature downstream.
+  defp agent_key_bytes(account) do
+    "0x" <> hexkey = account.agent
     Base.decode16!(hexkey, case: :mixed)
   end
 
@@ -548,15 +560,13 @@ defmodule RiptideExecutor.Hyperliquid.Client do
   end
 
   # Spot account state — the perps' sibling ledger under HL's
-  # unified margin. Consumed only by Venue.balance_detail/0 (the
-  # two-account view); the walk itself is perps-only. Lives at the
-  # BOTTOM of the module as a later addition — same shape as
-  # clearinghouse_state/2, different info type.
-  def spot_clearinghouse_state(user \\ master_address()) do
-    case info(%{"type" => "spotClearinghouseState", "user" => user}) do
+  # unified margin. Consumed only by Venue.balance_detail/1 (the
+  # two-account view); the walk itself is perps-only. Same shape as
+  # clearinghouse_state/1, different info type.
+  def spot_clearinghouse_state(account) do
+    case info(%{"type" => "spotClearinghouseState", "user" => account.master}) do
       {:ok, state} -> {:ok, state}
       e -> e
     end
   end
 end
-

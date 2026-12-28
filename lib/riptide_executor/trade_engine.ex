@@ -2,91 +2,41 @@ defmodule RiptideExecutor.TradeEngine do
   @moduledoc """
   Turns a ladder prediction into a managed trade.
 
-  The narrowest module in the executor, deliberately: it is the
-  single decision point between "the feed said something" and "real
-  money moves". Everything below it (TradeSupervisor, ManagedTrade)
-  assumes execution is authorized; everything above it (Feed) only
-  routes. TradeEngine decides WHETHER a ladder becomes a trade, on
-  WHAT venue, and at WHAT capital base.
+  The single decision point between "the feed said something" and
+  "real money moves". TradeEngine decides WHETHER a ladder becomes
+  a trade, on WHAT venue, in WHICH wallet, and in WHAT mode.
 
-  ## LADDERS ONLY
+  ## Direction → wallet
 
-  The only tradeable event is a full multi-tier ladder prediction —
-  a map with a non-empty "tiers" list. The legacy flat "prediction"
-  event is refused at the clause level (`execute/1`'s second clause)
-  and logged, never traded. This is the executor-side half of the
-  contract whose other half is Feed's handler, which also drops flat
-  predictions; both layers must agree for a trade to exist.
+  Bullish signals trade the LONG wallet, bearish the SHORT wallet —
+  RiptideExecutor.Accounts.for_direction/1 resolves the credential
+  pair. The bankroll is read from THAT wallet's live account value
+  at every ladder.
 
-  ## The safety gate — DRY_RUN
+  ## Trade mode
 
-  DRY_RUN=true (the DEFAULT) is the safe state: the ladder is logged
-  in full and its ledger record is opened-and-immediately-closed as
-  :dry_run. This is not a no-op — recording the decision keeps the
-  track record honest about what the system WOULD have traded during
-  dry-run periods, while guaranteeing zero venue contact.
-
-  DRY_RUN=false sends real orders. The flag is read on EVERY
-  execution (not cached at boot), so flipping it in the running
-  node's environment takes effect on the next ladder without a
-  restart.
-
-  ## Venue and capital selection
-
-    - VENUE env ("hyperliquid" | "kucoin", default hyperliquid)
-      selects the Venue adapter. venue_module/0 is THE one resolution
-      point for the module name — Reconcile duplicates the env read
-      with its own case clause; if a third venue is ever added, BOTH
-      sites must change. (Deliberate duplication of a two-way switch:
-      an indirection module for one if-expression is not worth the
-      risk of the two call sites diverging in behavior.)
-    - BANKROLL_USD (default 10_000.0) is the notional capital base
-      passed to the walk. It is the NUMBER the Kelly sizing divides
-      against — it is NOT read from the venue balance. The fund's
-      model is fixed-fractional risk on a declared bankroll, not
-      whatever the account happens to hold; account state is
-      reconciliation's business, not sizing's.
+  TRADE_MODE env (or trade_mode/1 at runtime): :ladder walks all
+  five tiers; {:tier, horizon} trades one tier only as the single
+  TP1/BE/TP2 trade. Open trades are unaffected by a mode change.
 
   ## Failure posture
 
-  Every downstream refusal is information, never a crash: an
-  already-running duplicate logs a warning (the dedupe triple did
-  its job), a genuine start failure logs an error and the ladder is
-  simply not traded. Nothing here retries — the feed's at-least-once
-  delivery means a genuinely dropped ladder will be re-delivered and
-  re-decided anyway.
+  Every downstream refusal is information, never a crash. Nothing
+  here retries — the feed re-delivers and the decision re-runs.
   """
 
   require Logger
 
-  alias RiptideExecutor.{Ledger, TradeSupervisor}
+  alias RiptideExecutor.{Accounts, Ledger, TradeSupervisor}
 
-  @doc """
-  The tradeable entry point: a ladder payload with a "tiers" list.
+  @tiers ~w(3h 6h 12h 24h 2d)
 
-  Flow:
-    1. Log the ladder in full (the LADDER ACCEPTED banner — the
-       permanent record of what the decision saw, readable in logs
-       long after DETS rotates).
-    2. DRY_RUN=true → record-and-close as :dry_run. Zero orders.
-    3. DRY_RUN=false → build the ManagedTrade args tuple
-       {venue_module, oracle_module, key, ladder, bankroll} and hand
-       it to TradeSupervisor. The dedupe key
-       {symbol, market_type, anchor_ts} is built here and travels
-       with the trade for its whole life — ledger record, registry
-       name, supervisor child id are all keyed on this triple.
-
-  Note the key uses the BROADCAST anchor_ts string, not a parsed
-  DateTime — every consumer (Ledger, Registry, supervisor id) keys
-  on the identical wire value, so no parsing round-trip can make two
-  consumers disagree about identity.
-  """
+  @doc "The tradeable entry point: a ladder payload with a \"tiers\" list."
   def execute(%{"tiers" => tiers} = ladder) when is_list(tiers) do
     log_ladder(ladder)
+    key = {ladder["symbol"], ladder["market_type"], ladder["anchor_ts"]}
 
     if dry_run?() do
-      key = {ladder["symbol"], ladder["market_type"], ladder["anchor_ts"]}
-
       Ledger.close_trade(key, %{
         total_r: 0.0,
         ending: :dry_run,
@@ -96,26 +46,33 @@ defmodule RiptideExecutor.TradeEngine do
 
       Logger.info("TradeEngine: DRY_RUN=true — ladder logged, closed as :dry_run")
     else
-      bankroll = num("BANKROLL_USD", 10_000.0)
-      key = {ladder["symbol"], ladder["market_type"], ladder["anchor_ts"]}
-      args = {venue_module(), RiptideExecutor.Oracle, key, ladder, bankroll}
+      dir = if ladder["direction"] == "bullish", do: :long, else: :short
+      account = Accounts.for_direction(dir)
+      mode = trade_mode()
 
-      case TradeSupervisor.start_trade(args) do
-        {:ok, pid} ->
-          Logger.info(
-            "TradeEngine: ManagedTrade queued #{inspect(pid)} on #{venue_name()} for #{inspect(key)}"
+      case venue_bankroll(account) do
+        nil ->
+          Logger.error(
+            "TradeEngine: #{account.side} wallet balance unreadable — ladder not traded"
           )
 
-        {:error, {:already_started, pid}} ->
-          # The dedupe triple caught a same-session duplicate delivery
-          # before the walk even started — the at-least-once feed
-          # working as designed. Benign.
-          Logger.warning("TradeEngine: trade already running #{inspect(pid)}")
+        bankroll ->
+          Logger.info("TradeEngine: routing #{ladder["direction"]} → #{account.side} wallet")
 
-        {:error, reason} ->
-          # Genuine start failure — ladder is NOT traded. No retry:
-          # the feed re-delivers and the decision re-runs.
-          Logger.error("TradeEngine: failed to start ManagedTrade: #{inspect(reason)}")
+          args = {venue_module(), RiptideExecutor.Oracle, key, ladder, bankroll, account, mode}
+
+          case TradeSupervisor.start_trade(args) do
+            {:ok, pid} ->
+              Logger.info(
+                "TradeEngine: ManagedTrade queued #{inspect(pid)} on #{venue_name()}/#{account.side} for #{inspect(key)}"
+              )
+
+            {:error, {:already_started, pid}} ->
+              Logger.warning("TradeEngine: trade already running #{inspect(pid)}")
+
+            {:error, reason} ->
+              Logger.error("TradeEngine: failed to start ManagedTrade: #{inspect(reason)}")
+          end
       end
     end
   end
@@ -124,16 +81,31 @@ defmodule RiptideExecutor.TradeEngine do
     Logger.warning("TradeEngine: refusing non-ladder payload — #{inspect(other)}")
   end
 
-  @doc """
-  THE one resolution point for the venue adapter module.
-  .env: VENUE=hyperliquid or VENUE=kucoin; anything else (including
-  unset) defaults to Hyperliquid.
+  # === Trade mode ===
 
-  CAUTION: Reconcile reads the same env with its own copy of this
-  case clause — keep both in sync when adding a venue. Public (not
-  defp) so diagnostic sessions can ask "which adapter is live"
-  without duplicating the env read a third time.
-  """
+  @doc "Current mode: :ladder or {:tier, horizon}."
+  def trade_mode, do: :persistent_term.get({__MODULE__, :trade_mode}, default_mode())
+
+  @doc "Switch what NEW signals trade: :ladder or a tier horizon."
+  def set_trade_mode(:ladder), do: put_mode(:ladder)
+  def set_trade_mode(h) when h in @tiers, do: put_mode({:tier, h})
+  def set_trade_mode(other), do: {:error, {:bad_mode, other}}
+
+  defp put_mode(m) do
+    :persistent_term.put({__MODULE__, :trade_mode}, m)
+    Logger.info("TradeEngine: trade mode → #{inspect(m)} (new trades only)")
+    :ok
+  end
+
+  defp default_mode do
+    case System.get_env("TRADE_MODE", "ladder") do
+      "ladder" -> :ladder
+      h when h in @tiers -> {:tier, h}
+      _ -> :ladder
+    end
+  end
+
+  @doc "THE one resolution point for the venue adapter module."
   def venue_module do
     case venue_name() do
       "kucoin" -> RiptideExecutor.Kucoin.Venue
@@ -144,12 +116,6 @@ defmodule RiptideExecutor.TradeEngine do
   @doc "The VENUE env name, defaulting to \"hyperliquid\"."
   def venue_name, do: System.get_env("VENUE", "hyperliquid")
 
-  # The full-ladder log line. This is the forensic record of the
-  # decision input: direction, entry price, anchor, and every tier's
-  # geometry. When auditing a closed trade months later, THIS block
-  # in the logs is the ground truth of what was broadcast — the
-  # ledger's copy of the ladder lives in DETS and can be inspected,
-  # but the log line survives even a corrupted ledger file.
   defp log_ladder(ladder) do
     tier_lines =
       Enum.map_join(ladder["tiers"], "\n", fn t ->
@@ -159,33 +125,53 @@ defmodule RiptideExecutor.TradeEngine do
     Logger.info("""
     ═══ LADDER ACCEPTED ═══
     #{ladder["direction"]} #{ladder["market_type"]} @ $#{ladder["entry_price"]}
-    anchor: #{ladder["anchor_ts"]}
+    anchor: #{ladder["anchor_ts"]}   mode: #{inspect(trade_mode())}
     risk anchor: #{ladder["risk_anchor_horizon"]}  Kelly: #{ladder["kelly_fraction"]}
     #{tier_lines}
     ═════════════════════════════════
     """)
+
+    :ok
   end
 
-  # Read per-call, never cached: flipping DRY_RUN in the environment
-  # of a running node takes effect on the next ladder. Default true —
-  # the system must be SAFE by absence of configuration.
   defp dry_run?, do: System.get_env("DRY_RUN", "true") == "true"
 
-  # Float env parser with fallback. An unparseable value silently
-  # uses the default rather than raising: a typo'd BANKROLL_USD must
-  # degrade to the default bankroll, never crash the feed's message
-  # handler.
-  defp num(name, default) do
-    case System.get_env(name) do
-      nil ->
-        default
+  # The bankroll is the DIRECTION'S wallet's live account value —
+  # read fresh at every ladder, never an env constant. nil when the
+  # wallet cannot be read or reports zero — the ladder is not traded.
+  defp venue_bankroll(account) do
+    case venue_name() do
+      "kucoin" ->
+        case RiptideExecutor.Kucoin.Venue.balance(account) do
+          {:ok, %{"data" => %{"availBalance" => v}}} ->
+            case to_number(v) do
+              n when n > 0.0 -> n
+              _ -> nil
+            end
 
-      v ->
-        case Float.parse(v) do
-          {f, _} -> f
-          :error -> default
+          _ ->
+            nil
+        end
+
+      _ ->
+        case RiptideExecutor.Hyperliquid.Venue.balance_detail(account) do
+          {:ok, d} when is_map(d) and is_number(d.total) and d.total > 0.0 -> d.total
+          _ -> nil
         end
     end
+  rescue
+    _ -> nil
   end
+
+  defp to_number(v) when is_number(v), do: v * 1.0
+
+  defp to_number(v) when is_binary(v) do
+    case Float.parse(v) do
+      {f, _} -> f
+      :error -> 0.0
+    end
+  end
+
+  defp to_number(_), do: 0.0
 end
 

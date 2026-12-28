@@ -3,15 +3,11 @@ defmodule RiptideExecutor.Kucoin.Venue do
   KuCoin Futures adapter for the Venue behaviour.
 
   Symbol: XBTUSDTM (linear USDT-margined BTC), contract size 0.001 BTC.
-  All quantities arrive as BTC floats from the wire format; everything
-  is converted here — contracts for size, tick-rounded prices.
+  The `account` argument is accepted everywhere and ignored — KuCoin
+  has one credential set per deployment, not one per direction.
 
   Stops are KuCoin trigger orders (orderType "stop", mark-price
-  trigger) — the ManagedTrade's cancel-replace ratchet becomes
-  cancel + re-place through this module.
-
-  Test against the futures sandbox first:
-  KUCOIN_BASE_URL=https://api-sandbox-futures.kucoin.com
+  trigger) — the cancel-replace ratchet is cancel + re-place.
   """
 
   require Logger
@@ -26,7 +22,7 @@ defmodule RiptideExecutor.Kucoin.Venue do
   # === Orders ===
 
   @impl RiptideExecutor.Venue
-  def place_market(%{side: side, qty: qty, reduce_only: ro}) do
+  def place_market(%{side: side, qty: qty, reduce_only: ro}, _account) do
     client().signed_request(:post, "/api/v1/orders", %{
       "symbol" => @symbol,
       "side" => side_str(side),
@@ -39,7 +35,7 @@ defmodule RiptideExecutor.Kucoin.Venue do
   end
 
   @impl RiptideExecutor.Venue
-  def place_limit(%{side: side, qty: qty, price: price, reduce_only: ro}) do
+  def place_limit(%{side: side, qty: qty, price: price, reduce_only: ro}, _account) do
     client().signed_request(:post, "/api/v1/orders", %{
       "symbol" => @symbol,
       "side" => side_str(side),
@@ -53,11 +49,8 @@ defmodule RiptideExecutor.Kucoin.Venue do
     |> unwrap_ref()
   end
 
-  # KuCoin trigger order: orderType "stop" + stopPrice. Mark-price
-  # trigger — the same reference price LadderRunner's close-breach
-  # convention implies.
   @impl RiptideExecutor.Venue
-  def place_stop(%{side: side, qty: qty, trigger_price: trigger}) do
+  def place_stop(%{side: side, qty: qty, trigger_price: trigger}, _account) do
     client().signed_request(:post, "/api/v1/orders", %{
       "symbol" => @symbol,
       "side" => side_str(side),
@@ -72,15 +65,13 @@ defmodule RiptideExecutor.Kucoin.Venue do
   end
 
   @impl RiptideExecutor.Venue
-  def cancel(ref) do
+  def cancel(ref, _account) do
     client().signed_request(:delete, "/api/v1/orders/#{ref}")
     |> case do
       {:ok, _} ->
         :ok
 
       {:error, reason} ->
-        # Already-gone orders are a fine cancel result — the ratchet
-        # races triggers routinely.
         if already_gone?(reason) do
           :ok
         else
@@ -92,12 +83,8 @@ defmodule RiptideExecutor.Kucoin.Venue do
 
   # === Fill polling ===
 
-  # Regular orders live at /api/v1/orders/{id}; trigger orders sit in
-  # a separate book at /api/v1/stopOrders until triggered. Poll both:
-  # a stop that's still untriggered is active, one that vanished has
-  # fired (confirm the fill via the resulting order or position).
   @impl RiptideExecutor.Venue
-  def order_status(ref) do
+  def order_status(ref, _account) do
     with {:ok, body} <- client().signed_request(:get, "/api/v1/orders/#{ref}"),
          {:ok, order} <- Map.fetch(body, "data"),
          true <- order["id"] != nil do
@@ -106,21 +93,17 @@ defmodule RiptideExecutor.Kucoin.Venue do
       _ ->
         case client().signed_request(:get, "/api/v1/stopOrders?orderId=#{ref}") do
           {:ok, %{"data" => [%{} = order | _]}} ->
-            # Still resting in the trigger book — active, unfilled.
             {:ok, %{"filled" => false, "fill_price" => nil, "active" => true, "raw" => order}}
 
           _ ->
-            # Not in either book: triggered and converted. The filled
-            # order carries the trigger's original id in stopOrderIds;
-            # treat as filled-at-trigger unless proven otherwise.
             {:ok, %{"filled" => true, "fill_price" => nil, "active" => false, "raw" => nil}}
         end
     end
   end
 
   @impl RiptideExecutor.Venue
-  def order_filled?(ref) do
-    case order_status(ref) do
+  def order_filled?(ref, account) do
+    case order_status(ref, account) do
       {:ok, %{"filled" => filled}} -> {:ok, filled}
       {:error, r} -> {:error, r}
     end
@@ -129,7 +112,7 @@ defmodule RiptideExecutor.Kucoin.Venue do
   # === Account ===
 
   @impl RiptideExecutor.Venue
-  def balance do
+  def balance(_account) do
     client().signed_request(:get, "/api/v1/account-overview?currency=USDT")
     |> case do
       {:ok, %{"data" => d}} -> {:ok, d}
@@ -138,7 +121,7 @@ defmodule RiptideExecutor.Kucoin.Venue do
   end
 
   @impl RiptideExecutor.Venue
-  def positions do
+  def positions(_account) do
     client().signed_request(:get, "/api/v1/positions")
     |> case do
       {:ok, %{"data" => d}} -> {:ok, d}
@@ -159,7 +142,7 @@ defmodule RiptideExecutor.Kucoin.Venue do
   end
 
   @impl RiptideExecutor.Venue
-  def set_leverage, do: :ok
+  def set_leverage(_account), do: :ok
 
   # === Private ===
 
@@ -170,9 +153,6 @@ defmodule RiptideExecutor.Kucoin.Venue do
   defp unwrap_ref({:error, _} = e), do: e
   defp unwrap_ref({:ok, body}), do: {:error, {:unexpected_order_response, body}}
 
-  # The order table's own shape is uniform: {"status" => "open"|"done",
-  # "filledSize" => contracts, "price" => limit price, ...}. "done" with
-  # zero fills = cancelled, not filled.
   defp normalize(order) do
     filled_contracts = to_float(order["filledSize"] || 0.0)
 
@@ -203,8 +183,6 @@ defmodule RiptideExecutor.Kucoin.Venue do
 
   defp already_gone?(_), do: false
 
-  # BTC floats → whole contracts. Floor — never round up size on a
-  # risk-constrained system; the dust difference is immaterial.
   defp to_contracts(qty), do: trunc(qty / @contract_size)
 
   defp to_tick(p) when is_number(p), do: Float.round(p * 1.0 / @tick) * @tick
@@ -224,3 +202,4 @@ defmodule RiptideExecutor.Kucoin.Venue do
 
   defp to_float(_), do: 0.0
 end
+
