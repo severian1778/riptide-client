@@ -43,12 +43,6 @@ defmodule RiptideExecutor.Status do
   trades are coasting on stale prices — treat as an incident.
   """
 
-  # Logger is not actually used in this module today, but required
-  # stays so future log lines don't repeat the
-  # "Logger.warning/1 is undefined" compile-error class seen in the
-  # sibling app.
-  require Logger
-
   alias RiptideExecutor.{Ledger, ManagedTrade, MarketFeed}
 
   # Box width in characters — matches TrackRecord's box for visual

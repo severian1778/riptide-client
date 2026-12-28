@@ -38,9 +38,6 @@ defmodule RiptideExecutor.TrackRecord do
     - by_day is limited to the last 7 ISO dates WITH closes — not a
       rolling calendar window. Quiet days simply don't appear.
   """
-
-  require Logger
-
   alias RiptideExecutor.Ledger
 
   # Box width in characters — matches Status.print's box so the two
@@ -176,7 +173,7 @@ defmodule RiptideExecutor.TrackRecord do
         field("💰 P&L", "$#{usd(s.pnl_usd)}", color_r: s.pnl_usd),
         blank(),
         field("✅ Wins", "#{s.wins}"),
-        field("❌ Losses", "#{s.losses}"), 
+        field("❌ Losses", "#{s.losses}"),
         field("⚪ Scratches", "#{s.scratches}"),
         field("🎯 Win rate", "#{Float.round(s.win_rate, 1)}%"),
         blank(),
@@ -300,4 +297,3 @@ defmodule RiptideExecutor.TrackRecord do
   # their own "-". Three decimals — R is read at that precision.
   defp r(x), do: "#{if x < 0, do: "", else: "+"}#{Float.round(x * 1.0, 3)}"
 end
-
