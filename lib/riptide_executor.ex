@@ -102,9 +102,9 @@ defmodule RiptideExecutor do
             case RiptideExecutor.Hyperliquid.Venue.balance_detail(account) do
               {:ok, d} when is_map(d) ->
                 IO.puts(
-                  "💵 #{account.side}: $#{Float.round(d.total, 2)}" <>
-                    " (perps $#{Float.round(d.perps.account_value, 2)}" <>
-                    " + spot $#{Float.round(d.spot.usdc, 2)})"
+                  "💵 #{account.side}: $#{fmt_p(d.total)}" <>
+                    " (perps $#{fmt_p(d.perps.account_value)}" <>
+                    " + spot $#{fmt_p(d.spot.usdc)})"
                 )
 
                 d.total
@@ -116,7 +116,7 @@ defmodule RiptideExecutor do
           end)
 
         if length(totals) > 1 do
-          IO.puts("💵 COMBINED: $#{Float.round(Enum.sum(totals), 2)}")
+          IO.puts("💵 COMBINED: $#{fmt_p(Enum.sum(totals))}")
         end
     end
 
